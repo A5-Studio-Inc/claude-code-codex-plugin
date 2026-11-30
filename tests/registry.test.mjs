@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { readAgents, serveRegistry, writeAgent } from '../scripts/registry.mjs'
+import { pruneAgents, readAgents, RECORD_MAX_AGE_MS, serveRegistry, writeAgent } from '../scripts/registry.mjs'
 
 test('separate sessions persist independently, survive registry-server restart, and retain stale records', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-registry-test-'))
@@ -16,10 +16,12 @@ test('separate sessions persist independently, survive registry-server restart, 
     const res = await fetch(`${server.address}/registry/${endpoint}`, { method: 'POST', body: JSON.stringify(body) })
     return { status: res.status, ...await res.json() }
   }
+  // Written now: a relay start prunes records older than RECORD_MAX_AGE_MS.
+  const now = Date.now()
   const agent = (id, sessionId) => ({
-    id, name: id, threadId: `thread-${id}`, sessionId, updatedAt: 10, status: 'interrupted',
+    id, name: id, threadId: `thread-${id}`, sessionId, updatedAt: now, status: 'interrupted',
     model: 'gpt-6.1-sol', effort: 'high', cwd: '/work', lastMessage: 'Dragon: \u2264 500 words \u2014 \u0433\u043e\u0442\u043e\u0432\u043e', activity: '',
-    startedAt: 1, turnStartedAt: 1, turnEndedAt: 10, tokens: 0, digest: [], outbox: [],
+    startedAt: 1, turnStartedAt: 1, turnEndedAt: now, tokens: 0, digest: [], outbox: [],
     sandbox: 'workspace-write', approvals: 'ask', currentTurnId: null, lastTurnId: null, lastTurnStatus: null, error: null,
   })
   try {
@@ -88,6 +90,56 @@ test('registry answers while the main thread is blocked and under concurrent lar
     assert.equal(Object.keys(read.agents).length, 10)
   } finally {
     await new Promise(resolve => registry.server.close(resolve))
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a relay start prunes records of jobs that run nothing and are older than 7 days; running, recent and unreadable ones stay', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-registry-test-'))
+  const now = Date.now()
+  const old = now - RECORD_MAX_AGE_MS - 60_000
+  const record = (id, updatedAt, extra = {}) => ({
+    id, name: id, threadId: `t-${id}`, sessionId: 's', updatedAt, status: 'idle',
+    model: 'm', effort: 'high', cwd: '/w', lastMessage: '', activity: '',
+    startedAt: 1, turnStartedAt: 1, turnEndedAt: updatedAt, tokens: 0, digest: [], outbox: [],
+    sandbox: 'workspace-write', approvals: 'ask', currentTurnId: null, lastTurnId: null, lastTurnStatus: null, error: null,
+    ...extra,
+  })
+  // Files as an older write left them: mtime at the record's own time.
+  const put = (name, text, mtime) => {
+    const file = path.join(dir, name)
+    fs.writeFileSync(file, text)
+    fs.utimesSync(file, mtime / 1000, mtime / 1000)
+  }
+  const putRecord = (agent, mtime = agent.updatedAt) => put(`${agent.id}.json`, JSON.stringify(agent), mtime)
+  let registry
+  try {
+    putRecord(record('stale', old))
+    putRecord(record('stale_failed', old, { status: 'failed', error: 'x' }))
+    putRecord(record('recent', now - 60_000))
+    putRecord(record('old_running', old, { status: 'running', currentTurnId: 'turn-1' }))
+    putRecord(record('old_starting', old, { status: 'starting' }))
+    putRecord(record('old_retry', old, { status: 'failed', capacityRetryAt: old + 30_000 }))
+    // An old record whose file was rewritten since (another session's write landing now) stays.
+    putRecord(record('rewritten', old), now)
+    put('broken.json', '{', old)
+    put('newer-format.json', JSON.stringify({ id: 'newer-format', version: 2 }), old)
+    put('stale.json.0123.tmp', '{', old)
+    put('fresh.json.4567.tmp', '{', now)
+    put('notes.txt', 'kept', old)
+
+    registry = await serveRegistry(dir)
+    assert.deepEqual(fs.readdirSync(dir).sort(), [
+      'broken.json', 'fresh.json.4567.tmp', 'newer-format.json', 'notes.txt',
+      'old_retry.json', 'old_running.json', 'old_starting.json', 'recent.json', 'rewritten.json',
+    ])
+    // Pruning again removes nothing more, and a missing directory is no error.
+    assert.deepEqual(pruneAgents(dir, now), [])
+    assert.deepEqual(pruneAgents(path.join(dir, 'missing'), now), [])
+    // Once the age passes, the recent record goes too.
+    assert.deepEqual(pruneAgents(dir, now + RECORD_MAX_AGE_MS), ['recent.json'])
+  } finally {
+    if (registry) await new Promise(resolve => registry.server.close(resolve))
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })

@@ -25,6 +25,47 @@ const validAgent = agent => agent && validId(agent.id) && typeof agent.threadId 
   [agent.currentTurnId, agent.lastTurnId, agent.lastTurnStatus, agent.error].every(value => value === null || typeof value === 'string') &&
   ['starting', 'running', 'idle', 'interrupted', 'failed'].includes(agent.status)
 
+/** How long a record of a job that runs nothing is kept: an older one is removed as a relay starts (pruneAgents). */
+export const RECORD_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+
+/** A job whose turn runs, is starting, or waits for a capacity retry: its record is never pruned, however old. */
+const isRunning = agent => agent.status === 'running' || agent.status === 'starting' ||
+  agent.currentTurnId !== null || (agent.capacityRetryAt ?? null) !== null
+
+/**
+ * Removes the records of jobs that run nothing and were last written more than `maxAgeMs` ago, and
+ * temporary files of writes cut off that long ago; returns the removed file names. A record this
+ * build cannot read (damaged, or written by a newer build) stays. A record rewritten meanwhile
+ * (its file is newer than the cutoff) stays too.
+ */
+export function pruneAgents(dir = registryDir, now = Date.now(), maxAgeMs = RECORD_MAX_AGE_MS) {
+  if (!fs.existsSync(dir)) return []
+  const removed = []
+  const isOld = file => now - fs.statSync(file).mtimeMs > maxAgeMs
+  for (const name of fs.readdirSync(dir)) {
+    const file = path.join(dir, name)
+    try {
+      if (name.endsWith('.tmp')) {
+        if (isOld(file)) {
+          fs.unlinkSync(file)
+          removed.push(name)
+        }
+        continue
+      }
+      if (!name.endsWith('.json')) continue
+      const agent = JSON.parse(fs.readFileSync(file, 'utf8'))
+      if (!validAgent(agent) || name !== `${agent.id}.json`) continue
+      if (isRunning(agent) || now - agent.updatedAt <= maxAgeMs || !isOld(file)) continue
+      fs.unlinkSync(file)
+      removed.push(name)
+    } catch (error) {
+      // One record that cannot be read or removed must not stop the others' pruning or the registry.
+      if (error.code !== 'ENOENT') process.stderr.write(`codex registry: cannot prune ${name}: ${error.message}\n`)
+    }
+  }
+  return removed
+}
+
 export function readAgents(query, dir = registryDir) {
   if (!fs.existsSync(dir)) return {}
   const agents = {}
@@ -121,6 +162,8 @@ async function listenRegistry(dir) {
 }
 
 if (!isMainThread && workerData?.dir) {
+  // Records are written for every job and never removed otherwise: each relay start drops the stale ones.
+  pruneAgents(workerData.dir)
   const { server, address } = await listenRegistry(workerData.dir)
   parentPort.postMessage(address)
 }

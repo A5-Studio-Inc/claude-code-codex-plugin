@@ -7,6 +7,7 @@ A5 Studio fork of 1.0.18 (see "Keeping in sync" in the README).
 Fixed:
 
 - An in-process teammate's result no longer depends on the engine's idle notification. With `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` and `teammateMode` `in-process`, a named `codex:*` Agent becomes a teammate, which the engine offers no `SubagentHandback`: the wrapper's hand-back failed with "No such tool available" and its final text reached the lead only as an idle notification, which stopped arriving after a context compaction. The plugin now records `isTeammate` from the spawn, and once the hand-back is refused it sends `main` the result as the teammate's own `SendMessage` before ending with the final text. The relay's outcome is read on the next step as for #21: a refusal is logged for the user (`codex_result` reads the result), never silent. Subagents that are not teammates are unchanged.
+- Job records no longer pile up in `~/.claude/plugins/codex-agents/`, which `scripts/registry.mjs` never deleted. Each relay start now removes the records of jobs that run nothing and were last written more than 7 days ago (a running, starting or capacity-retrying job's record stays however old, as do records it cannot read), and temporary files of writes cut off that long ago.
 
 ## 1.0.18
 
