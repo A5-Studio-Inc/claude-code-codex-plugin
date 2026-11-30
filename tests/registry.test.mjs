@@ -126,6 +126,7 @@ test('a relay start prunes records of jobs that run nothing and are older than 7
     put('newer-format.json', JSON.stringify({ id: 'newer-format', version: 2 }), old)
     put('stale.json.0123.tmp', '{', old)
     put('fresh.json.4567.tmp', '{', now)
+    put('crashed.json.lock', '', old)
     put('notes.txt', 'kept', old)
 
     registry = await serveRegistry(dir)
@@ -133,7 +134,7 @@ test('a relay start prunes records of jobs that run nothing and are older than 7
       'broken.json', 'fresh.json.4567.tmp', 'newer-format.json', 'notes.txt',
       'old_retry.json', 'old_running.json', 'old_starting.json', 'recent.json',
     ])
-    // A write that lands between the first read and the move is put back, not removed.
+    // A write that lands between the first read and the removal keeps the record: the pruner reads it again under its lock.
     putRecord(record('raced', old))
     const read = fs.readFileSync
     let raced = false
@@ -152,8 +153,14 @@ test('a relay start prunes records of jobs that run nothing and are older than 7
     }
     assert.equal(raced, true)
     assert.equal(readAgents({ ids: ['raced'] }, dir).raced.status, 'running')
-    assert.ok(!fs.readdirSync(dir).some(name => name.endsWith('.prune')))
+    assert.ok(!fs.readdirSync(dir).some(name => name.endsWith('.lock')))
     fs.unlinkSync(path.join(dir, 'raced.json'))
+    // A record whose lock a writer holds is left for the next relay start.
+    putRecord(record('locked', old))
+    fs.writeFileSync(path.join(dir, 'locked.json.lock'), '')
+    assert.deepEqual(pruneAgents(dir, now), [])
+    fs.unlinkSync(path.join(dir, 'locked.json.lock'))
+    assert.deepEqual(pruneAgents(dir, now), ['locked.json'])
     // Pruning again removes nothing more, and a missing directory is no error.
     assert.deepEqual(pruneAgents(dir, now), [])
     assert.deepEqual(pruneAgents(path.join(dir, 'missing'), now), [])

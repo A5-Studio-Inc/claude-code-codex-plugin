@@ -258,8 +258,6 @@ test('a daemon start removes the logs of daemons that are gone, keeping its own,
     // A relay's note before it creates the directory and launches its daemon.
     put(base, 'launching.log', Date.now() / 1000)
     put(base, 'not-a-log.txt')
-    // A sweep cut off between its move and its removal.
-    put(base, 'gone-cleaned.log.0123456789ab.sweep')
   })
   try {
     assert.deepEqual(fs.readdirSync(base).filter(name => !fs.statSync(path.join(base, name)).isDirectory() || name.startsWith('gone')).sort(),

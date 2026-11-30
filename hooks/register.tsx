@@ -213,7 +213,7 @@ async function patchAgent(
     if (!agent) return all
     const next = { ...agent, ...change(agent), updatedAt: Math.max(now, agent.updatedAt + 1) }
     // A job that runs again has no handed-back result: its next end is handed back.
-    written = sanitize(isLive(next) ? { ...next, handedBackTurnId: null } : next)
+    written = sanitize(isLive(next) ? { ...next, handedBackTurnId: null, ...(next.teammateRelay && { teammateRelay: null }) } : next)
     return { ...all, [id]: written }
   })
   if (written) await afterWrite($, agents, written, before)
@@ -987,6 +987,10 @@ async function reconcileAgents($: Engine, address?: string, ref?: string): Promi
       // A newer copy may be the snapshot's, its busy fields blank: those come from disk, so no write blanks them there.
       else all[id] = { ...all[id]!, ...snapshotLossy(agent) }
     }
+    // A job the registry pruned (it ran nothing for RECORD_MAX_AGE_MS) stays gone: no cached or snapshot copy revives it.
+    for (const [id, agent] of Object.entries(all)) {
+      if (!disk[id] && !isLive(agent) && now - agent.updatedAt > RECORD_MAX_AGE_MS) delete all[id]
+    }
     for (const id of nativeIds) {
       const agent = all[id]
       if (agent && agent.sessionId !== sessionId) {
@@ -1070,15 +1074,16 @@ async function* textStep(e: { turnId: string; index: number }, text: string): As
  * may not deliver (it stopped after a compaction). So the wrapper sends main the result as its own
  * SendMessage, then reads that call's outcome on the next step: delivered, the final text says so;
  * refused or unknown, the user is told and the final text is the whole result. The phase is on the
- * job's record, so a reload between the two steps neither sends it twice nor loses the outcome.
+ * job's record until the job runs again, so a reload or a repeated step between the two neither sends
+ * it twice nor loses the outcome.
  */
 async function* teammateStep($: Engine, e: { turnId: string; index: number }, agent: CodexAgent): AsyncGenerator<TurnStepChunk, TurnStepResult> {
   const key = handBackKey(agent)
   const relay = agent.teammateRelay
-  if (relay && relay.key === key) {
+  // The phase stays until the job runs again (patchAgent clears it), so a repeated step reads the same outcome.
+  if (relay && relay.key === key && agent.handedBackTurnId === key) {
     const messages = await $.session.messages({ agentId: agent.id }).catch(() => undefined)
     const use = Array.isArray(messages) ? messages.flatMap(message => message.toolUses).find(call => call.tool_use_id === relay.toolUseId) : undefined
-    await patchAgent($, agent.id, () => ({ teammateRelay: null }))
     if (use && use.isError !== true) return yield* textStep(e, `${agent.name}'s Codex turn ended; its result went to main as ${agent.name}'s message. codex_result ${agent.name} reads it again.`)
     $.ui.log(use
       ? `codex: ${agent.name}'s result to main was not delivered: ${use.text ?? 'Claude Code refused the SendMessage call'}. codex_result ${agent.name} reads it.`
@@ -1089,8 +1094,11 @@ async function* teammateStep($: Engine, e: { turnId: string; index: number }, ag
   if (isHandedBack(agent)) return yield* textStep(e, noNewTurn(agent))
   const id = toolUseId()
   // Recorded before the call: a reload or a failed step after it reads this outcome rather than send again.
+  // A failed registry write still leaves the phase in this module's state, which the send below matches.
   // A peer's resume needs no copy of its own (#18): this message is main's.
-  await patchAgent($, agent.id, () => ({ handedBackTurnId: key, teammateRelay: { key, toolUseId: id }, resumedBy: null }))
+  await patchAgent($, agent.id, () => ({ handedBackTurnId: key, teammateRelay: { key, toolUseId: id }, resumedBy: null })).catch(error =>
+    $.ui.log(`codex: recording that ${agent.name}'s result goes to main failed: ${errorText(error)}`, { to: 'debug' }),
+  )
   const message = `${agent.name}'s Codex turn ended. Its result:\n\n${wrapperAnswer(agent)}`
   return yield* toolStep(e, 'SendMessage', { to: 'main', summary: `${agent.name} finished`, message }, id)
 }
@@ -1421,7 +1429,8 @@ async function onReady($: Engine, address: string, reattached: boolean, active: 
     // A reattached daemon holds the thread on its connection, its turn running or its end buffered: that end releases it.
     if (turnId || reattached) loadedThreads.add(agent.threadId)
     if (turnId) {
-      return [id, { ...agent, status: 'running', currentTurnId: turnId, updatedAt: Math.max(now, agent.updatedAt + 1) }]
+      // Running again, it has no handed-back result, nor a teammate's sent one (as patchAgent keeps it).
+      return [id, { ...agent, status: 'running', currentTurnId: turnId, handedBackTurnId: null, ...(agent.teammateRelay && { teammateRelay: null }), updatedAt: Math.max(now, agent.updatedAt + 1) }]
     }
     // A reattached daemon replays the turn's end from its buffer; a new one never saw it.
     return [id, reattached ? agent : {

@@ -219,48 +219,30 @@ const recordedPid = dir => {
 
 /**
  * Removes the logs beside `dir` of daemons that are gone (their directory removed, or its recorded pid
- * not alive) and untouched for DEAD_LOG_MIN_AGE_MS; never this daemon's own, nor one a relay wrote to meanwhile.
- * Returns how many it removed.
+ * not alive) and untouched for DEAD_LOG_MIN_AGE_MS; never this daemon's own. Returns how many it removed.
+ * A relay that launches a daemon first appends a note to its log, and its launcher opens the log by
+ * name tens of milliseconds later, after a process start: so the size and pid are read again right
+ * before the removal, and a note landing in between costs that one line, never a live daemon's log.
  */
 const removeDeadLogs = (dir, log) => {
   const base = path.dirname(dir)
   const own = path.basename(logPathOf(dir))
+  const isGone = name => {
+    const pid = recordedPid(path.join(base, name.slice(0, -'.log'.length)))
+    return pid === null || !isAlive(pid)
+  }
   let removed = 0
   for (const name of fs.readdirSync(base)) {
-    // A sweep cut off between its move and its removal left this: its log was gone already.
-    if (/\.log\.[0-9a-f]{12}\.sweep$/.test(name)) {
-      try {
-        if (Date.now() - fs.statSync(path.join(base, name)).mtimeMs >= DEAD_LOG_MIN_AGE_MS) fs.unlinkSync(path.join(base, name))
-      } catch {}
-      continue
-    }
     if (!name.endsWith('.log') || name === own) continue
     const file = path.join(base, name)
     try {
-      const pid = recordedPid(path.join(base, name.slice(0, -'.log'.length)))
-      if (pid !== null && isAlive(pid)) continue
+      if (!isGone(name)) continue
       const seen = fs.statSync(file)
       if (Date.now() - seen.mtimeMs < DEAD_LOG_MIN_AGE_MS) continue
-      // A relay may note a launch in it after the look above: move it aside first (atomically), and
-      // put it back when it changed meanwhile or its daemon's pid lives now.
-      const moved = `${file}.${randomBytes(6).toString('hex')}.sweep`
-      fs.renameSync(file, moved)
-      const now = fs.statSync(moved)
-      const relaunched = recordedPid(path.join(base, name.slice(0, -'.log'.length)))
-      if (now.size === seen.size && now.mtimeMs === seen.mtimeMs && (relaunched === null || !isAlive(relaunched))) {
-        fs.unlinkSync(moved)
-        removed += 1
-        continue
-      }
-      try {
-        fs.linkSync(moved, file)
-        fs.unlinkSync(moved)
-      } catch (error) {
-        // A newer log took the name: keep both lines' worth by appending the moved one's.
-        if (error.code !== 'EEXIST') throw error
-        fs.appendFileSync(file, fs.readFileSync(moved))
-        fs.unlinkSync(moved)
-      }
+      const again = fs.statSync(file)
+      if (again.size !== seen.size || again.mtimeMs !== seen.mtimeMs || !isGone(name)) continue
+      fs.unlinkSync(file)
+      removed += 1
     } catch (error) {
       if (error.code !== 'ENOENT') log(`could not remove the log ${name}: ${error.message}`)
     }

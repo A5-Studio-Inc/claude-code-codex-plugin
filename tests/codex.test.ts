@@ -562,9 +562,20 @@ test('an in-process teammate sends main its result as its message and reads the 
   expect((await step($, 'a1', steps())).result).toMatchObject({ answer: 'DONE', toolUses: [], stopReason: 'end_turn' })
   expect(fake.logs).toContain("codex: mate's result to main was not delivered: denied. codex_result mate reads it.")
   expect(fake.rpcs.slice(rpcs).filter(rpc => rpc.method === 'turn/steer' || rpc.method === 'turn/start')).toEqual([])
+  // Another step of the same ended turn sends nothing again and reads the same outcome.
+  const repeated = await step($, 'a1', steps())
+  expect(repeated.result).toMatchObject({ answer: 'DONE', toolUses: [] })
+
+  // Codex works on under the same turn id: the sent phase is void, and its next end goes to main anew.
+  push(fake, note('item/started', { threadId: 'th-1', turnId: 'turn-1', item: { type: 'reasoning' } }))
+  await until(fake, async () => fake.disk.a1?.status === 'running', 'running again')
   expect(fake.disk.a1?.teammateRelay).toBeNull()
-  // Another step of the same ended turn sends nothing again.
-  expect((await step($, 'a1', steps())).result.answer).toContain('No new Codex turn ran')
+  fake.waitQueue = [completed('turn-1', 'DONE2')]
+  await awaitCall($, 'a1')
+  const again = await step($, 'a1', steps())
+  expect(inputOf(again.chunks)).toMatchObject({ to: 'main', message: expect.stringMatching(/\n\nDONE2$/) })
+  fake.messages.a1 = [sendOutcome((again.chunks[0] as { id: string }).id, { text: 'Message sent' })]
+  expect((await step($, 'a1', steps())).result.answer).toContain('its result went to main')
 
   // A resume's turn: delivered, so the final text only says where the result went.
   expect(await send($, 'mate', 'more')).toEqual({ isDelivered: true })
@@ -593,7 +604,7 @@ test('an in-process teammate sends main its result as its message and reads the 
   expect(await finalOf($, 'a2', 1)).toBe('PLAIN')
   fake.messages.a2 = [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'h1', tool: 'SubagentHandback', input: {}, text: 'No such tool available', isError: true }] }]
   expect((await step($, 'a2', 2)).result).toMatchObject({ answer: 'PLAIN', toolUses: [], stopReason: 'end_turn' })
-  expect(fake.logs.filter(line => line.includes('not delivered') || line.includes('is unknown'))).toHaveLength(2)
+  expect(fake.logs.filter(line => line.includes('not delivered') || line.includes('is unknown'))).toHaveLength(3)
   expect(fake.modelSteps).toBe(0)
   done(fake)
 })
@@ -1508,6 +1519,10 @@ test("a relay start writes back this session's jobs, except one older than the r
   await start($, fake, { reattached: true, active: {} })
   await until(fake, async () => fake.disk.recent !== undefined, 'the recent job written back')
   expect(fake.disk.stale).toBeUndefined()
+  // Nor does a cached or snapshot copy keep it addressable.
+  expect((await agentsOf(fake)).stale).toBeUndefined()
+  expect(await send($, 'stale', 'hello')).toMatchObject({ isDelivered: true })
+  expect(fake.rpcs.filter(rpc => rpc.method === 'turn/start' || rpc.method === 'thread/resume')).toEqual([])
   done(fake)
 })
 
