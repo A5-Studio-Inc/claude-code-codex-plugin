@@ -47,10 +47,12 @@ const call = (address, method, urlPath, body) => new Promise((resolve, reject) =
 const note = (method, params) => ({ method, params })
 
 /** Starts the daemon over the fake Codex; resolves its address, its process and a stop that cleans up. */
-async function startDaemon(env = {}) {
+async function startDaemon(env = {}, setup = () => {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-test-'))
   const dir = path.join(base, 'd-1')
   fs.mkdirSync(dir)
+  // What earlier daemons left beside this one's directory.
+  await setup(base)
   const fake = path.join(base, 'fake-codex.mjs')
   fs.writeFileSync(fake, FAKE_CODEX, { mode: 0o755 })
   const daemon = spawn(process.execPath, [BRIDGE, '--daemon', fake, dir], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true, env: { ...process.env, ...env } })
@@ -67,7 +69,7 @@ async function startDaemon(env = {}) {
     await new Promise(resolve => setTimeout(resolve, 100))
     try {
       const candidate = process.platform === 'win32' ? fs.readFileSync(file, 'utf8') : file
-      if ((await call(candidate, 'GET', '/health')).ok) return { address: candidate, daemon, stop, dir, fake, log: () => log }
+      if ((await call(candidate, 'GET', '/health')).ok) return { address: candidate, daemon, stop, dir, base, fake, log: () => log }
     } catch {}
   }
   await stop()
@@ -227,6 +229,41 @@ test('with no relay the daemon keeps a running turn while the named Claude Code 
     assert.match(text, /^\d{4}-\d\d-\d\dT\S+ daemon \d+: /m)
   } finally {
     claude.kill()
+    await stop()
+  }
+})
+
+test('a daemon start removes the logs of daemons that are gone, keeping its own, live ones and ones written in the last 10 minutes', async () => {
+  // A pid that no longer runs.
+  const ended = spawn(process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true })
+  await new Promise(resolve => ended.once('exit', resolve))
+  const old = Date.now() / 1000 - 3600
+  const put = (base, name, mtime = old) => {
+    fs.writeFileSync(path.join(base, name), 'earlier daemon\n')
+    fs.utimesSync(path.join(base, name), mtime, mtime)
+  }
+  const daemonDir = (base, name, pid) => {
+    fs.mkdirSync(path.join(base, name))
+    fs.writeFileSync(path.join(base, name, 'pid'), String(pid))
+  }
+  const { stop, base, log } = await startDaemon({}, base => {
+    put(base, 'd-1.log')
+    // Gone: its directory was cleaned up, or its recorded pid ended (a crash).
+    put(base, 'gone-cleaned.log')
+    put(base, 'gone-crashed.log')
+    daemonDir(base, 'gone-crashed', ended.pid)
+    // Live: another session's daemon, idle for an hour.
+    put(base, 'live.log')
+    daemonDir(base, 'live', process.pid)
+    // A relay's note before it creates the directory and launches its daemon.
+    put(base, 'launching.log', Date.now() / 1000)
+    put(base, 'not-a-log.txt')
+  })
+  try {
+    assert.deepEqual(fs.readdirSync(base).filter(name => !fs.statSync(path.join(base, name)).isDirectory() || name.startsWith('gone')).sort(),
+      ['d-1.log', 'fake-codex.mjs', 'gone-crashed', 'launching.log', 'live.log', 'not-a-log.txt'])
+    assert.match(log(), /removed 2 log\(s\) of daemons that are gone/)
+  } finally {
     await stop()
   }
 })
