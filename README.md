@@ -190,6 +190,18 @@ Processes end with the work they serve:
 - On Windows, which has no SIGTERM, the daemon stops Codex with its whole process tree by force (`taskkill /T /F`), so Codex runs none of its own cleanup on the way out.
 - The hooks plugin API is early access and may change between Claude Code releases.
 
+## Keeping in sync
+
+This is A5 Studio's fork of [SSS135/claude-code-codex-plugin](https://github.com/SSS135/claude-code-codex-plugin). Our patches stay as separate commits on top of upstream, and versions carry an `-a5.<n>` suffix (`1.0.18-a5.1`). To take a new upstream release:
+
+```
+git remote add upstream https://github.com/SSS135/claude-code-codex-plugin.git   # once
+git fetch upstream --tags
+git merge <upstream tag>     # or the release commit, e.g. "1.0.19: ...", when upstream did not tag it
+```
+
+Merge, never rebase or force-push: our patch commits keep their history. Resolve conflicts in the merge commit, set the version to the upstream version plus the next `-a5.<n>`, and run the tests below.
+
 ## Development
 
 ```

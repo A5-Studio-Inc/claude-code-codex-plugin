@@ -536,6 +536,44 @@ test('the wrapper loop: codex_await while Codex runs, then the Codex final messa
   done(fake)
 })
 
+test('an in-process teammate whose hand-back the engine refuses sends main its result, then ends with the final text; a refused send is logged', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await start($, fake)
+  await spawn($, fake, 'sleep 20', { name: 'mate', isTeammate: true })
+  await spawn($, fake, 'sleep 20', { name: 'plain' })
+  expect(fake.disk.a1?.isTeammate).toBe(true)
+  expect(fake.disk.a2?.isTeammate).toBeUndefined()
+  const refused: SessionMessage = { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'h1', tool: 'SubagentHandback', input: {}, text: 'No such tool available', isError: true }] }
+
+  // The teammate tries the hand-back first; refused, it sends main the result as its own message.
+  fake.waitQueue = [completed('turn-1', 'DONE')]
+  await awaitCall($, 'a1')
+  expect(await finalOf($, 'a1', 1)).toBe('DONE')
+  fake.messages.a1 = [refused]
+  const copy = await step($, 'a1', 2)
+  expect(copy.chunks[0]).toMatchObject({ kind: 'tool', name: 'SendMessage' })
+  expect(inputOf(copy.chunks)).toEqual({ to: 'main', summary: 'mate finished', message: "mate's Codex turn ended. Its result:\n\nDONE" })
+  // The plugin allows its own relay; the engine refuses it anyway (a host rule): the user is told, Codex starts no turn.
+  const id = (copy.chunks[0] as { id: string }).id
+  expect(await $.tool.check({ tool: 'SendMessage', tool_use_id: id, input: {} } as never)).toMatchObject({ decision: 'allow' })
+  fake.messages.a1 = [refused, { role: 'assistant', text: '', toolUses: [{ tool_use_id: id, tool: 'SendMessage', input: {}, text: 'denied', isError: true }] }]
+  const rpcs = fake.rpcs.length
+  const last = await step($, 'a1', 3)
+  expect(last.result).toMatchObject({ answer: 'DONE', toolUses: [], stopReason: 'end_turn' })
+  expect(fake.logs).toContain("codex: mate's result to main was not delivered: denied. codex_result mate reads it.")
+  expect(fake.rpcs.slice(rpcs).filter(rpc => rpc.method === 'turn/steer' || rpc.method === 'turn/start')).toEqual([])
+
+  // A subagent that is no teammate ends with the final text alone, as before.
+  push(fake, note('turn/completed', { threadId: 'th-2', turn: { id: 'turn-2', status: 'completed', items: [{ type: 'agentMessage', text: 'PLAIN', phase: 'final_answer' }] } }))
+  await until(fake, async () => fake.disk.a2?.status === 'idle', 'plain finished')
+  expect(await finalOf($, 'a2', 1)).toBe('PLAIN')
+  fake.messages.a2 = [refused]
+  expect((await step($, 'a2', 2)).result).toMatchObject({ answer: 'PLAIN', toolUses: [], stopReason: 'end_turn' })
+  expect(fake.logs.filter(line => line.includes('not delivered'))).toHaveLength(1)
+  expect(fake.modelSteps).toBe(0)
+  done(fake)
+})
+
 test('an unreadable Workflow transcript permits one hand-back attempt then final text', { timeoutMs: 20_000 }, async ($, on) => {
   const fake = fakeBridge(on)
   try {

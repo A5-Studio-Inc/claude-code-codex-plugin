@@ -608,6 +608,8 @@ type JobInput = {
   approvals: CodexApprovals
   cwd: string
   msgKey: string
+  /** The Agent call made an in-process teammate (agent teams): its result also goes to main as its message. */
+  isTeammate?: true
 }
 
 /** Starts and names the Codex thread; the turn starts once the subagent's id is known. */
@@ -649,6 +651,7 @@ async function newAgent($: Engine, id: string, threadId: string, input: JobInput
     tokens: 0,
     error: null,
     msgKey: input.msgKey,
+    ...(input.isTeammate && { isTeammate: true }),
     outbox: [],
     digest: [],
     startedAt: now,
@@ -1048,6 +1051,9 @@ async function isHandbackRefused($: Engine, agentId: string, turnId: string): Pr
 
 /** Per wrapper, the report its last SubagentHandback call carried: where the engine refuses that call, the same text follows as the final answer. */
 const handBackTexts = new Map<string, { turnId: string; text: string }>()
+
+/** Per teammate wrapper, the turn whose result it already sent main: its next step ends with the final text. */
+const teammateRelays = new Map<string, string>()
 
 const structuredTurns = new Map<string, { turnId: string; repairs: number; callId?: string; error?: string }>()
 /** shortcut: 2.1.319 exposes no request tools/schema; observe its enforcement row until the SDK exposes them. */
@@ -1592,6 +1598,7 @@ export const register: Register = (on, options) => {
           approvals,
           cwd: e.cwd ?? (await $.session.cwd()),
           msgKey: crypto.randomUUID().replaceAll('-', ''),
+          ...((e as { isTeammate?: boolean }).isTeammate === true && { isTeammate: true as const }),
         }
         const thread = await startThread($, input)
         threadId = thread.threadId
@@ -1684,6 +1691,8 @@ export const register: Register = (on, options) => {
           )
           agent = (await read($, agentsAtom))[e.agentId]
         }
+      } else if (use === undefined && relay.final) {
+        $.ui.log(`codex: whether ${agent.name}'s result reached main is unknown (its transcript is unreadable). codex_result ${agent.name} reads it.`, { to: 'debug' })
       }
     }
     while (agent && agent.outbox.length > 0) {
@@ -1721,6 +1730,13 @@ export const register: Register = (on, options) => {
       }
       const tools = await $.tool.list()
       if (structuredRequired.has(e.agentId) || tools.some(tool => tool.name === 'StructuredOutput')) return yield* structuredStep($, e, wrapperAnswer(agent))
+      const handBack = handBackTexts.get(e.agentId)
+      const text = handBack?.turnId === e.turnId ? handBack.text : wrapperAnswer(agent)
+      // A teammate whose result went to main last step ends with the final text, never a second hand-back.
+      if (teammateRelays.get(e.agentId) === e.turnId) {
+        teammateRelays.delete(e.agentId)
+        return yield* textStep(e, text)
+      }
       // $.tool.list() is the session's tool pool, never this agent's: it lacks SubagentHandback even where
       // the engine requires it (auto mode), so only a failed call tells that the engine does not offer it.
       const isRefused = await isHandbackRefused($, e.agentId, e.turnId)
@@ -1735,8 +1751,17 @@ export const register: Register = (on, options) => {
         handBackTexts.set(e.agentId, { turnId: e.turnId, text: report })
         return yield* toolStep(e, HANDBACK_TOOL, { message: report })
       }
-      const handBack = handBackTexts.get(e.agentId)
-      const text = handBack?.turnId === e.turnId ? handBack.text : wrapperAnswer(agent)
+      // An in-process teammate (agent teams) is offered no SubagentHandback, and its final text reaches
+      // the lead only through the engine's idle notification, which it may not deliver (after a
+      // compaction, for one): main gets the result first as this agent's message, whose outcome the
+      // next step checks (a refusal is logged for the user).
+      if (agent.isTeammate) {
+        teammateRelays.set(e.agentId, e.turnId)
+        const id = toolUseId()
+        pendingRelays.set(e.agentId, { id, to: 'main', final: true })
+        const message = `${agent.name}'s Codex turn ended. Its result:\n\n${text}`
+        return yield* toolStep(e, 'SendMessage', { to: 'main', summary: `${agent.name} finished`, message }, id)
+      }
       return yield* textStep(e, text)
     }
     return yield* toolStep(e, AWAIT_TOOL, {})
@@ -1827,6 +1852,7 @@ export const register: Register = (on, options) => {
     const done = await next(e)
     if (e.agentId !== undefined) {
       structuredRequired.delete(e.agentId)
+      teammateRelays.delete(e.agentId)
       structuredTurns.delete(e.agentId)
       pendingRelays.delete(e.agentId)
       agentEndedAt.set(e.agentId, await $.clock.now())
