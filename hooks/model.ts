@@ -835,6 +835,9 @@ export function describeAgent(agent: CodexAgent, now: number): string {
 
 export const RECENT_FINISHED_MS = 30 * 60_000
 
+/** How long scripts/registry.mjs keeps the record of a job that runs nothing (its RECORD_MAX_AGE_MS, kept equal). */
+export const RECORD_MAX_AGE_MS = 7 * 24 * 60 * 60_000
+
 /** Whether a job runs or finished within RECENT_FINISHED_MS: list_agents shows it and peers reach it, its wrapper ended or not. */
 export const isRecent = (agent: CodexAgent, now: number): boolean => isLive(agent) || agent.turnEndedAt >= now - RECENT_FINISHED_MS
 

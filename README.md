@@ -40,7 +40,7 @@ Each agent runs the newest model of its family listed by the Codex CLI, comparin
 What happens then:
 
 - The plugin starts the Codex thread and turn itself, with the Agent call's prompt exactly as given (header lines taken off), in the Agent call's `cwd` or the session's. Nothing is relayed through a Claude model.
-- The agent the engine starts for it is a thin wrapper. Every model request of its loop is answered by the plugin (a `turn.step` hook): while Codex works, the wrapper calls the plugin's `codex_await` tool, and once the Codex turn ends, it hands back the Codex final message, verbatim. Codex `error` notifications (model capacity, retries, a failed compaction) are warnings shown by `codex_list` and `codex_result`, not an end; a failed turn end counts only when the thread does no more work for 30 s, and then the thread is released (its MCP servers stop). A turn that failed because the model is at capacity (`codexErrorInfo` `serverOverloaded` or HTTP 503/529, or "at capacity", "overloaded", 503 or 529 in its error or the latest Codex warning) is retried with `continue` on the same thread (the original prompt is not sent again) up to 4 times, after 30 s, 1, 2 and 4 min; then the job fails. A retry that does not start counts as one; a turn that ends normally resets the count. Where the engine requires a background subagent to report through `SubagentHandback` (auto mode), that call carries it; where the engine does not offer that tool, the failed call is followed by the message as the final text. The plugin itself never calls a Claude model. While the bridge is down or restarting, `codex_await` waits for it (trying again every 10 s) instead of ending the job. Claude Code's own background-agent summarizer still runs for the wrapper, as for any background subagent: a small Haiku call that reads the wrapper's transcript and writes its panel line.
+- The agent the engine starts for it is a thin wrapper. Every model request of its loop is answered by the plugin (a `turn.step` hook): while Codex works, the wrapper calls the plugin's `codex_await` tool, and once the Codex turn ends, it hands back the Codex final message, verbatim. Codex `error` notifications (model capacity, retries, a failed compaction) are warnings shown by `codex_list` and `codex_result`, not an end; a failed turn end counts only when the thread does no more work for 30 s, and then the thread is released (its MCP servers stop). A turn that failed because the model is at capacity (`codexErrorInfo` `serverOverloaded` or HTTP 503/529, or "at capacity", "overloaded", 503 or 529 in its error or the latest Codex warning) is retried with `continue` on the same thread (the original prompt is not sent again) up to 4 times, after 30 s, 1, 2 and 4 min; then the job fails. A retry that does not start counts as one; a turn that ends normally resets the count. Where the engine requires a background subagent to report through `SubagentHandback` (auto mode), that call carries it; where the engine does not offer that tool, the failed call is followed by the message as the final text. An in-process teammate (agent teams' `teammateMode` `in-process`), which the engine offers no `SubagentHandback` and whose final text reaches the lead only as an idle notification, instead sends `main` the result as its own `SendMessage`; its final text then says the result went to `main`, or, when that send was refused or its outcome is unknown, is the whole result and the refusal is logged for the user. The plugin itself never calls a Claude model. While the bridge is down or restarting, `codex_await` waits for it (trying again every 10 s) instead of ending the job. Claude Code's own background-agent summarizer still runs for the wrapper, as for any background subagent: a small Haiku call that reads the wrapper's transcript and writes its panel line.
 - The wrapper is a real background subagent: it is in the task list ("↓ to manage"), and its finish row and the notification Claude reads are the engine's own.
 - `SendMessage` to the agent (by its agentId, or the `name` the Agent call gave) goes to Codex first: it steers the running turn, or, once the agent finished, starts a new turn on the same Codex thread and resumes the agent, which then notifies again; the resumed agent keeps its job, name and settings. This also holds for an interrupted job and for one Claude Code no longer lists as an agent. A resumed agent never hands back the previous result again; when no new Codex turn ran, it says so. A steer that times out is reported as not delivered rather than sent again as a new turn. If Codex refuses the message, `SendMessage` reports it as not delivered, with the reason (for a failed hook, its failure kind and message). Sent by another agent (a Claude subagent, or another Codex job), it reaches Codex as `Message from agent <name>:` and the text, so Codex knows whom to answer; from `main` it arrives as it is. A job the user stopped refuses other agents' messages ("<name> was stopped by the user"); only `main`'s `SendMessage` resumes it, which clears the stop. When `SendMessage`'s hook started a turn but Claude Code then did not deliver the message, that turn is interrupted.
 - Codex can message the session, other Codex jobs and Claude subagents mid-task (see Messages from Codex below), and a `SendMessage` reply reaches its running turn.
@@ -76,22 +76,24 @@ Each job uses the Agent call's explicit or generated `name`; the record numbers 
 At a Claude Code prompt:
 
 ```
-/plugin marketplace add SSS135/claude-code-codex-plugin
+/plugin marketplace add A5-Studio-Inc/claude-code-codex-plugin
 /plugin install codex@codex-plugin
 ```
 
 Or in one line, answering `y` to add the marketplace and then choosing a scope:
 
 ```
-/plugin install codex --marketplace SSS135/claude-code-codex-plugin
+/plugin install codex --marketplace A5-Studio-Inc/claude-code-codex-plugin
 ```
 
 From a shell:
 
 ```
-claude plugin marketplace add SSS135/claude-code-codex-plugin
+claude plugin marketplace add A5-Studio-Inc/claude-code-codex-plugin
 claude plugin install codex@codex-plugin
 ```
+
+The fork keeps upstream's marketplace name, `codex-plugin`, so the plugin stays `codex@codex-plugin` and settings that enable it keep working. To move an install from upstream to the fork, the `codex-plugin` marketplace's source must name the fork: where `extraKnownMarketplaces` in a settings file declares it (A5 hosts do, through a5-hosts' managed settings), change the entry's `repo` there, since Claude Code refuses to add a marketplace whose source differs from that entry; otherwise `claude plugin marketplace remove codex-plugin` and add the fork. Then `claude plugin marketplace update codex-plugin` and `claude plugin update codex@codex-plugin`; a session picks the new version up when it next starts. On A5 hosts the rollout path is a5-hosts: once its unit lands, it declares this marketplace and pins the plugin to a fork commit for every account that runs Claude Code, and bumping that pin is how a fork update rolls out, never a hand install. Until then those hosts' managed settings still name upstream.
 
 ### Requirements
 
@@ -114,7 +116,7 @@ Since 0.2.9, the default list reports how many older finished jobs it hides, inc
 
 `id` is the agent's agentId or the job's name (its description, as `codex_list` shows it); `codex_result` and `codex_stop` reach saved jobs, including older ones and other sessions'. The list reconciles saved jobs with Claude's native agent IDs, so a restored agent is still included when Claude's session ID changes. A third tool, `codex_await`, serves the wrapper agents alone and refuses any other caller.
 
-Jobs are saved separately under `~/.claude/plugins/codex-agents/` (`CLAUDE_CONFIG_DIR/plugins/codex-agents/` when set), outside temporary task folders and versioned plugin installs. After a process restart, a running job is shown as interrupted; `SendMessage` loads its saved Codex thread with `thread/resume` and starts a new turn before resuming the wrapper. If its saved record or thread is missing, the message is refused with a clear reason and the wrapper stops instead of retrying `codex_await`. Records already lost by older versions cannot be reconstructed automatically.
+Jobs are saved separately under `~/.claude/plugins/codex-agents/` (`CLAUDE_CONFIG_DIR/plugins/codex-agents/` when set), outside temporary task folders and versioned plugin installs. After a process restart, a running job is shown as interrupted; `SendMessage` loads its saved Codex thread with `thread/resume` and starts a new turn before resuming the wrapper. If its saved record or thread is missing, the message is refused with a clear reason and the wrapper stops instead of retrying `codex_await`. Records already lost by older versions cannot be reconstructed automatically. Each relay start removes the records of jobs that run nothing (not running, starting or waiting for a capacity retry) and were last written more than 7 days ago, with temporary files of writes cut off that long ago; a record it cannot read stays. A message to such a job is then refused as one with a missing record.
 
 Since 0.2.10, job lines distinguish runtime from time since finishing: `running 3m 10s` or `idle, ran 7m 22s, finished 53m ago`. Failed and interrupted jobs keep their status too. The finish age uses the same end timestamp as the default list's 30-minute filter; a seven-minute job finished 53 minutes ago is hidden by default. Older records without an end timestamp omit timing.
 
@@ -163,7 +165,7 @@ The bridge exists because the plugin API cannot write to a child process's stdin
 
 The relay starts with the session and again on the next codex call or codex:* spawn after it stopped (the daemon sat idle, crashed, or a plugin reload ended the relay), so a stopped bridge never needs a restart of Claude Code. Every relay start runs from the `session.start` hook's context, which no hook's time limit ends, so a relay started during a short hook such as `codex_await` outlives it (after a plugin reload that did not run `session.start` again, the calling hook starts it). After an outage a call starts the relay up to 3 times. Hooks wait for it in pauses that do not count against their time budget, and agent spawns, `codex_list`, `codex_result` and `SendMessage` retry a request the daemon refused to connect while it restarts; a request that reached the daemon is never sent again. When it cannot start, the call or spawn is refused with how it ended, the last lines it wrote to stderr (or the daemon log's tail) and what to do. A relay never launches a second daemon over one that does not answer: it asks `/health` 3 times, 5 s each, and while the daemon's recorded pid lives waits up to 30 s more, then fails with a message to end that process.
 
-Each daemon logs one timestamped line per lifecycle event (relay attach and detach, the Claude Code pid watched and gone, Codex start and exit with its code and stderr tail, grace, shutdown reason, health waits and relaunches, idle exit) to `<dir>.log` beside its directory: `/tmp/cxb-<uid>/<key>-<build>.log`, on Windows `%TEMP%\cxb\<key>-<build>.log`. The log survives the daemon; over 1 MiB at a launch it is cut to its last 256 KiB. It runs with `NODE_OPTIONS` minus preloads (`--require`, `--import`, `--loader`) of files no longer on disk: some terminals preload a file of their own there and delete it later, which would stop every node before it runs a line.
+Each daemon logs one timestamped line per lifecycle event (relay attach and detach, the Claude Code pid watched and gone, Codex start and exit with its code and stderr tail, grace, shutdown reason, health waits and relaunches, idle exit) to `<dir>.log` beside its directory: `/tmp/cxb-<uid>/<key>-<build>.log`, on Windows `%TEMP%\cxb\<key>-<build>.log`. The log survives the daemon; over 1 MiB at a launch it is cut to its last 256 KiB. Each daemon's start removes the logs of daemons that are gone (their directory removed, or its recorded pid not running) and untouched for 10 minutes; it never removes its own log or a live daemon's. It runs with `NODE_OPTIONS` minus preloads (`--require`, `--import`, `--loader`) of files no longer on disk: some terminals preload a file of their own there and delete it later, which would stop every node before it runs a line.
 
 Processes end with the work they serve:
 
@@ -189,6 +191,18 @@ Processes end with the work they serve:
 - Resuming a thread right after Claude Code restarts can take about 20 seconds while Codex reloads it.
 - On Windows, which has no SIGTERM, the daemon stops Codex with its whole process tree by force (`taskkill /T /F`), so Codex runs none of its own cleanup on the way out.
 - The hooks plugin API is early access and may change between Claude Code releases.
+
+## Keeping in sync
+
+This is A5 Studio's fork of [SSS135/claude-code-codex-plugin](https://github.com/SSS135/claude-code-codex-plugin). Our patches stay as separate commits on top of upstream, and versions carry an `-a5.<n>` suffix (`1.0.18-a5.1`). To take a new upstream release:
+
+```
+git remote add upstream https://github.com/SSS135/claude-code-codex-plugin.git   # once
+git fetch upstream --tags
+git merge <upstream tag>     # or the release commit, e.g. "1.0.19: ...", when upstream did not tag it
+```
+
+Merge, never rebase or force-push: our patch commits keep their history. Resolve conflicts in the merge commit, set the version to the upstream version plus the next `-a5.<n>`, and run the tests below.
 
 ## Development
 

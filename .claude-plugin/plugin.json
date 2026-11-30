@@ -1,6 +1,6 @@
 {
   "name": "codex",
-  "version": "1.0.18",
+  "version": "1.0.18-a5.1",
   "author": {
     "name": "SSS135"
   },
@@ -57,7 +57,7 @@
       ]
     }
   },
-  "homepage": "https://github.com/SSS135/claude-code-codex-plugin",
-  "repository": "https://github.com/SSS135/claude-code-codex-plugin",
+  "homepage": "https://github.com/A5-Studio-Inc/claude-code-codex-plugin",
+  "repository": "https://github.com/A5-Studio-Inc/claude-code-codex-plugin",
   "license": "MIT"
 }

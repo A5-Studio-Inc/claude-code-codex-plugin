@@ -25,6 +25,90 @@ const validAgent = agent => agent && validId(agent.id) && typeof agent.threadId 
   [agent.currentTurnId, agent.lastTurnId, agent.lastTurnStatus, agent.error].every(value => value === null || typeof value === 'string') &&
   ['starting', 'running', 'idle', 'interrupted', 'failed'].includes(agent.status)
 
+/** How long a record of a job that runs nothing is kept: an older one is removed as a relay starts (pruneAgents). */
+export const RECORD_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+
+/** A job whose turn runs, is starting, or waits for a capacity retry: its record is never pruned, however old. */
+const isRunning = agent => agent.status === 'running' || agent.status === 'starting' ||
+  agent.currentTurnId !== null || (agent.capacityRetryAt ?? null) !== null
+
+/** Whether a parsed record may be pruned at `now`: a valid job running nothing, last written more than `maxAgeMs` before. */
+const isPrunable = (agent, name, now, maxAgeMs) =>
+  validAgent(agent) && name === `${agent.id}.json` && !isRunning(agent) && now - agent.updatedAt > maxAgeMs
+
+/** A record's lock older than this was left by a holder that died: the next one takes it over. */
+const LOCK_STALE_MS = 10_000
+
+/**
+ * Runs `fn` holding `<file>.lock` (created exclusively), waiting up to `waitMs` for another holder;
+ * `{acquired: false}` when it could not take it in time. writeAgent and pruneAgents hold it, so a
+ * record is never removed between a writer's check and its rename, nor a new one removed by a
+ * pruner that read the old one.
+ */
+function withLock(file, waitMs, fn) {
+  const lock = `${file}.lock`
+  const deadline = Date.now() + waitMs
+  for (;;) {
+    try {
+      fs.closeSync(fs.openSync(lock, 'wx', 0o600))
+      break
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) {
+          fs.unlinkSync(lock)
+          continue
+        }
+      } catch {}
+      if (Date.now() >= deadline) return { acquired: false }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
+    }
+  }
+  try {
+    return { acquired: true, value: fn() }
+  } finally {
+    try {
+      fs.unlinkSync(lock)
+    } catch {}
+  }
+}
+
+/**
+ * Removes the records of jobs that run nothing and were last written more than `maxAgeMs` ago, and
+ * temporary and lock files left that long ago; returns the removed file names. A record this build
+ * cannot read (damaged, or written by a newer build) stays. Each record is read again under its lock
+ * before removal, so a write that landed meanwhile keeps it; a record being written is skipped.
+ * Writers of builds before this one take no lock, which leaves them the short window between that
+ * read and the removal.
+ */
+export function pruneAgents(dir = registryDir, now = Date.now(), maxAgeMs = RECORD_MAX_AGE_MS) {
+  if (!fs.existsSync(dir)) return []
+  const removed = []
+  for (const name of fs.readdirSync(dir)) {
+    const file = path.join(dir, name)
+    try {
+      if (name.endsWith('.tmp') || name.endsWith('.lock')) {
+        if (now - fs.statSync(file).mtimeMs > maxAgeMs) {
+          fs.unlinkSync(file)
+          removed.push(name)
+        }
+        continue
+      }
+      if (!name.endsWith('.json') || !isPrunable(JSON.parse(fs.readFileSync(file, 'utf8')), name, now, maxAgeMs)) continue
+      const pruned = withLock(file, 0, () => {
+        if (!isPrunable(JSON.parse(fs.readFileSync(file, 'utf8')), name, now, maxAgeMs)) return false
+        fs.unlinkSync(file)
+        return true
+      })
+      if (pruned.value) removed.push(name)
+    } catch (error) {
+      // One record that cannot be read or removed must not stop the others' pruning or the registry.
+      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) process.stderr.write(`codex registry: cannot prune ${name}: ${error.message}\n`)
+    }
+  }
+  return removed
+}
+
 export function readAgents(query, dir = registryDir) {
   if (!fs.existsSync(dir)) return {}
   const agents = {}
@@ -48,20 +132,24 @@ export function writeAgent(agent, dir = registryDir) {
   if (!validAgent(agent)) throw new Error('invalid Codex agent record')
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const file = path.join(dir, `${agent.id}.json`)
-  // A reload can migrate an old plugin-store snapshot; keep the newer file.
-  if (fs.existsSync(file)) {
+  const write = () => {
+    // A reload can migrate an old plugin-store snapshot; keep the newer file.
+    if (fs.existsSync(file)) {
+      try {
+        const held = JSON.parse(fs.readFileSync(file, 'utf8'))
+        if (validAgent(held) && held.id === agent.id && held.updatedAt > agent.updatedAt) return
+      } catch {}
+    }
+    const temporary = `${file}.${randomUUID()}.tmp`
     try {
-      const held = JSON.parse(fs.readFileSync(file, 'utf8'))
-      if (validAgent(held) && held.id === agent.id && held.updatedAt > agent.updatedAt) return
-    } catch {}
+      fs.writeFileSync(temporary, JSON.stringify(agent), { mode: 0o600 })
+      fs.renameSync(temporary, file)
+    } finally {
+      if (fs.existsSync(temporary)) fs.unlinkSync(temporary)
+    }
   }
-  const temporary = `${file}.${randomUUID()}.tmp`
-  try {
-    fs.writeFileSync(temporary, JSON.stringify(agent), { mode: 0o600 })
-    fs.renameSync(temporary, file)
-  } finally {
-    if (fs.existsSync(temporary)) fs.unlinkSync(temporary)
-  }
+  // A pruner holds the lock for one read and one removal; a write never fails for want of it.
+  if (!withLock(file, 2_000, write).acquired) write()
 }
 
 /** The new relay serves persistence even when it reattaches to an older daemon. */
@@ -121,6 +209,8 @@ async function listenRegistry(dir) {
 }
 
 if (!isMainThread && workerData?.dir) {
+  // Records are written for every job and never removed otherwise: each relay start drops the stale ones.
+  pruneAgents(workerData.dir)
   const { server, address } = await listenRegistry(workerData.dir)
   parentPort.postMessage(address)
 }

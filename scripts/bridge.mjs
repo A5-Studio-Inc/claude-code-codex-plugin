@@ -49,7 +49,8 @@
 //           IDLE_MS with no turn running and no request in flight; the plugin
 //           starts a new one when it next needs Codex. Lifecycle events go, one
 //           timestamped line each, to <dir>.log beside the directory, so the log
-//           outlives the daemon that wrote it. Codex stops a thread's MCP servers (scripts/codex-msg among them)
+//           outlives the daemon that wrote it; each daemon's start removes the logs of daemons that are
+//           gone (removeDeadLogs). Codex stops a thread's MCP servers (scripts/codex-msg among them)
 //           when it unloads the thread, and all of them when it exits; off
 //           Windows the daemon then ends what is left of codex's process group. Codex
 //           subscribes this connection to each sub-agent thread a job spawns and unloads
@@ -80,6 +81,11 @@ const HEALTH_TIMEOUT_MS = Number(process.env.CODEX_BRIDGE_HEALTH_TIMEOUT_MS) || 
 const HEALTH_TRIES = 3
 /** How long a relay waits for a daemon that does not answer but whose pid lives, before it gives up (never starting another over it). */
 const LIVE_WAIT_MS = Number(process.env.CODEX_BRIDGE_LIVE_WAIT_MS) || 30_000
+/**
+ * A log whose daemon is gone is removed by the next daemon's start once it is this old: younger, it may be
+ * a relay's note written just before that relay creates the directory and launches its daemon.
+ */
+const DEAD_LOG_MIN_AGE_MS = 10 * 60_000
 /** The log beside a daemon directory is cut to its last LOG_KEEP bytes once it passes LOG_CAP. */
 const LOG_CAP = 1024 * 1024
 const LOG_KEEP = 256 * 1024
@@ -212,6 +218,39 @@ const recordedPid = dir => {
 }
 
 /**
+ * Removes the logs beside `dir` of daemons that are gone (their directory removed, or its recorded pid
+ * not alive) and untouched for DEAD_LOG_MIN_AGE_MS; never this daemon's own. Returns how many it removed.
+ * A relay that launches a daemon first appends a note to its log, and its launcher opens the log by
+ * name tens of milliseconds later, after a process start: so the size and pid are read again right
+ * before the removal, and a note landing in between costs that one line, never a live daemon's log.
+ */
+const removeDeadLogs = (dir, log) => {
+  const base = path.dirname(dir)
+  const own = path.basename(logPathOf(dir))
+  const isGone = name => {
+    const pid = recordedPid(path.join(base, name.slice(0, -'.log'.length)))
+    return pid === null || !isAlive(pid)
+  }
+  let removed = 0
+  for (const name of fs.readdirSync(base)) {
+    if (!name.endsWith('.log') || name === own) continue
+    const file = path.join(base, name)
+    try {
+      if (!isGone(name)) continue
+      const seen = fs.statSync(file)
+      if (Date.now() - seen.mtimeMs < DEAD_LOG_MIN_AGE_MS) continue
+      const again = fs.statSync(file)
+      if (again.size !== seen.size || again.mtimeMs !== seen.mtimeMs || !isGone(name)) continue
+      fs.unlinkSync(file)
+      removed += 1
+    } catch (error) {
+      if (error.code !== 'ENOENT') log(`could not remove the log ${name}: ${error.message}`)
+    }
+  }
+  return removed
+}
+
+/**
  * The codex.exe of the Codex desktop app (Store package OpenAI.Codex), or null.
  * Its folder name carries the app version and WindowsApps cannot be listed, so
  * Windows is asked where the package lives.
@@ -299,6 +338,12 @@ async function daemon(codexPath, dir) {
     windowsHide: true,
   })
   log(`started in ${dir}; codex app-server pid ${codex.pid ?? 'none'}: ${[file, ...leading].join(' ')}`)
+  try {
+    const removed = removeDeadLogs(dir, log)
+    if (removed > 0) log(`removed ${removed} log(s) of daemons that are gone`)
+  } catch (error) {
+    log(`sweeping the logs of daemons that are gone failed: ${error.message}`)
+  }
   // A codex that cannot start: say why in the log (the relay reports its tail).
   codex.on('error', error => {
     const hint = error.code === 'ENOENT' ? ' (not found: install the Codex app, or `npm install -g @openai/codex` for the node on PATH, or set the codexPath plugin option)' : ''
