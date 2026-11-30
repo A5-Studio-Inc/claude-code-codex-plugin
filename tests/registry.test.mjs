@@ -120,8 +120,8 @@ test('a relay start prunes records of jobs that run nothing and are older than 7
     putRecord(record('old_running', old, { status: 'running', currentTurnId: 'turn-1' }))
     putRecord(record('old_starting', old, { status: 'starting' }))
     putRecord(record('old_retry', old, { status: 'failed', capacityRetryAt: old + 30_000 }))
-    // An old record whose file was rewritten since (another session's write landing now) stays.
-    putRecord(record('rewritten', old), now)
+    // A session's own write landing as the prune runs: renamed over the stale record after its first read.
+    putRecord(record('raced', old))
     put('broken.json', '{', old)
     put('newer-format.json', JSON.stringify({ id: 'newer-format', version: 2 }), old)
     put('stale.json.0123.tmp', '{', old)
@@ -131,8 +131,29 @@ test('a relay start prunes records of jobs that run nothing and are older than 7
     registry = await serveRegistry(dir)
     assert.deepEqual(fs.readdirSync(dir).sort(), [
       'broken.json', 'fresh.json.4567.tmp', 'newer-format.json', 'notes.txt',
-      'old_retry.json', 'old_running.json', 'old_starting.json', 'recent.json', 'rewritten.json',
+      'old_retry.json', 'old_running.json', 'old_starting.json', 'recent.json',
     ])
+    // A write that lands between the first read and the move is put back, not removed.
+    putRecord(record('raced', old))
+    const read = fs.readFileSync
+    let raced = false
+    fs.readFileSync = function (file, ...rest) {
+      const text = read.call(this, file, ...rest)
+      if (!raced && String(file) === path.join(dir, 'raced.json')) {
+        raced = true
+        writeAgent(record('raced', now, { status: 'running', currentTurnId: 'turn-2' }), dir)
+      }
+      return text
+    }
+    try {
+      assert.deepEqual(pruneAgents(dir, now), [])
+    } finally {
+      fs.readFileSync = read
+    }
+    assert.equal(raced, true)
+    assert.equal(readAgents({ ids: ['raced'] }, dir).raced.status, 'running')
+    assert.ok(!fs.readdirSync(dir).some(name => name.endsWith('.prune')))
+    fs.unlinkSync(path.join(dir, 'raced.json'))
     // Pruning again removes nothing more, and a missing directory is no error.
     assert.deepEqual(pruneAgents(dir, now), [])
     assert.deepEqual(pruneAgents(path.join(dir, 'missing'), now), [])

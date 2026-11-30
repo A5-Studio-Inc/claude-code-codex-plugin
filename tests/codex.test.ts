@@ -2,7 +2,7 @@ import type { On, SessionMessage, TurnStepChunk, TurnStepResult } from 'claude-c
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 
-import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, bridgeTarget, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, listText, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure } from '../hooks/model'
+import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, bridgeTarget, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, listText, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure, RECORD_MAX_AGE_MS } from '../hooks/model'
 import type { CodexAgent } from '../types'
 
 // A fake bridge: the relay's stdout is a queue the test pushes NDJSON into,
@@ -536,40 +536,64 @@ test('the wrapper loop: codex_await while Codex runs, then the Codex final messa
   done(fake)
 })
 
-test('an in-process teammate whose hand-back the engine refuses sends main its result, then ends with the final text; a refused send is logged', { timeoutMs: 20_000 }, async ($, on) => {
+test('an in-process teammate sends main its result as its message and reads the outcome: delivered, refused, unknown; never twice', { timeoutMs: 20_000 }, async ($, on) => {
   const fake = fakeBridge(on)
   await start($, fake)
   await spawn($, fake, 'sleep 20', { name: 'mate', isTeammate: true })
   await spawn($, fake, 'sleep 20', { name: 'plain' })
   expect(fake.disk.a1?.isTeammate).toBe(true)
   expect(fake.disk.a2?.isTeammate).toBeUndefined()
-  const refused: SessionMessage = { role: 'assistant', text: '', toolUses: [{ tool_use_id: 'h1', tool: 'SubagentHandback', input: {}, text: 'No such tool available', isError: true }] }
+  const sendOutcome = (id: string, extra: { text: string; isError?: true }): SessionMessage => ({ role: 'assistant', text: '', toolUses: [{ tool_use_id: id, tool: 'SendMessage', input: {}, ...extra }] })
+  const steps = (() => { let index = 0; return () => (index += 1) })()
 
-  // The teammate tries the hand-back first; refused, it sends main the result as its own message.
+  // The turn ends: no hand-back (the engine offers a teammate none), the result goes to main as mate's message.
   fake.waitQueue = [completed('turn-1', 'DONE')]
   await awaitCall($, 'a1')
-  expect(await finalOf($, 'a1', 1)).toBe('DONE')
-  fake.messages.a1 = [refused]
-  const copy = await step($, 'a1', 2)
+  const copy = await step($, 'a1', steps())
   expect(copy.chunks[0]).toMatchObject({ kind: 'tool', name: 'SendMessage' })
   expect(inputOf(copy.chunks)).toEqual({ to: 'main', summary: 'mate finished', message: "mate's Codex turn ended. Its result:\n\nDONE" })
-  // The plugin allows its own relay; the engine refuses it anyway (a host rule): the user is told, Codex starts no turn.
   const id = (copy.chunks[0] as { id: string }).id
+  // The phase is on the record, so a reloaded module reads the same outcome.
+  expect(fake.disk.a1).toMatchObject({ handedBackTurnId: 'turn-1', teammateRelay: { key: 'turn-1', toolUseId: id } })
   expect(await $.tool.check({ tool: 'SendMessage', tool_use_id: id, input: {} } as never)).toMatchObject({ decision: 'allow' })
-  fake.messages.a1 = [refused, { role: 'assistant', text: '', toolUses: [{ tool_use_id: id, tool: 'SendMessage', input: {}, text: 'denied', isError: true }] }]
+  // The engine refused it anyway (a host rule): the user is told, the final text is the whole result, Codex starts no turn.
+  fake.messages.a1 = [sendOutcome(id, { text: 'denied', isError: true })]
   const rpcs = fake.rpcs.length
-  const last = await step($, 'a1', 3)
-  expect(last.result).toMatchObject({ answer: 'DONE', toolUses: [], stopReason: 'end_turn' })
+  expect((await step($, 'a1', steps())).result).toMatchObject({ answer: 'DONE', toolUses: [], stopReason: 'end_turn' })
   expect(fake.logs).toContain("codex: mate's result to main was not delivered: denied. codex_result mate reads it.")
   expect(fake.rpcs.slice(rpcs).filter(rpc => rpc.method === 'turn/steer' || rpc.method === 'turn/start')).toEqual([])
+  expect(fake.disk.a1?.teammateRelay).toBeNull()
+  // Another step of the same ended turn sends nothing again.
+  expect((await step($, 'a1', steps())).result.answer).toContain('No new Codex turn ran')
 
-  // A subagent that is no teammate ends with the final text alone, as before.
+  // A resume's turn: delivered, so the final text only says where the result went.
+  expect(await send($, 'mate', 'more')).toEqual({ isDelivered: true })
+  expect(await $.agent.spawn(spawnInput('more', { name: 'mate', resume: { agentId: 'a1' } }))).toMatchObject({ agentId: 'a1' })
+  fake.waitQueue = [completed('turn-3', 'MORE')]
+  expect((await awaitCall($, 'a1')).result).toBe('MORE')
+  const second = await step($, 'a1', steps())
+  expect(inputOf(second.chunks)).toMatchObject({ to: 'main', message: expect.stringMatching(/\n\nMORE$/) })
+  fake.messages.a1 = [sendOutcome((second.chunks[0] as { id: string }).id, { text: 'Message sent' })]
+  expect((await step($, 'a1', steps())).result.answer).toBe("mate's Codex turn ended; its result went to main as mate's message. codex_result mate reads it again.")
+
+  // A third turn whose transcript cannot be read: the outcome is unknown, so the user is told and the final text is the result.
+  expect(await send($, 'mate', 'again')).toEqual({ isDelivered: true })
+  expect(await $.agent.spawn(spawnInput('again', { name: 'mate', resume: { agentId: 'a1' } }))).toMatchObject({ agentId: 'a1' })
+  fake.waitQueue = [completed('turn-4', 'AGAIN')]
+  await awaitCall($, 'a1')
+  expect((await step($, 'a1', steps())).chunks[0]).toMatchObject({ kind: 'tool', name: 'SendMessage' })
+  fake.messagesDeny = 'unreadable'
+  expect((await step($, 'a1', steps())).result).toMatchObject({ answer: 'AGAIN', stopReason: 'end_turn' })
+  expect(fake.logs).toContain("codex: whether mate's result reached main is unknown (its transcript is unreadable, or the plugin reloaded before the send). codex_result mate reads it.")
+  fake.messagesDeny = null
+
+  // A subagent that is no teammate keeps the hand-back, then the final text alone where that is refused.
   push(fake, note('turn/completed', { threadId: 'th-2', turn: { id: 'turn-2', status: 'completed', items: [{ type: 'agentMessage', text: 'PLAIN', phase: 'final_answer' }] } }))
   await until(fake, async () => fake.disk.a2?.status === 'idle', 'plain finished')
   expect(await finalOf($, 'a2', 1)).toBe('PLAIN')
-  fake.messages.a2 = [refused]
+  fake.messages.a2 = [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'h1', tool: 'SubagentHandback', input: {}, text: 'No such tool available', isError: true }] }]
   expect((await step($, 'a2', 2)).result).toMatchObject({ answer: 'PLAIN', toolUses: [], stopReason: 'end_turn' })
-  expect(fake.logs.filter(line => line.includes('not delivered'))).toHaveLength(1)
+  expect(fake.logs.filter(line => line.includes('not delivered') || line.includes('is unknown'))).toHaveLength(2)
   expect(fake.modelSteps).toBe(0)
   done(fake)
 })
@@ -1471,6 +1495,20 @@ const savedAgent = (id: string, extra: Partial<CodexAgent> = {}): CodexAgent => 
   currentTurnId: 'old-turn', lastTurnId: null, lastTurnStatus: null, lastMessage: 'previous result',
   activity: 'working', msgKey: `key-${id}`, outbox: [], tokens: 123, error: null, digest: [],
   startedAt: 1, updatedAt: 2, turnStartedAt: 1, turnEndedAt: 0, sessionId: 'old-session', ...extra,
+})
+
+test("a relay start writes back this session's jobs, except one older than the registry keeps that runs nothing", { timeoutMs: 20_000 }, async ($, on) => {
+  const now = RECORD_MAX_AGE_MS + 10 * 60_000
+  const fake = fakeBridge(on, {
+    agents: {
+      stale: savedAgent('stale', { sessionId: 'session-1', status: 'idle', currentTurnId: null, updatedAt: 60_000 }),
+      recent: savedAgent('recent', { sessionId: 'session-1', status: 'idle', currentTurnId: null, updatedAt: now - 60_000 }),
+    },
+  }, {}, {}, now)
+  await start($, fake, { reattached: true, active: {} })
+  await until(fake, async () => fake.disk.recent !== undefined, 'the recent job written back')
+  expect(fake.disk.stale).toBeUndefined()
+  done(fake)
 })
 
 test('restart with an empty store restores native jobs from disk across session IDs, then resumes the real Codex thread before delivery', { timeoutMs: 20_000 }, async ($, on) => {

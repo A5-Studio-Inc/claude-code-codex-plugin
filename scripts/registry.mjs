@@ -32,35 +32,53 @@ export const RECORD_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 const isRunning = agent => agent.status === 'running' || agent.status === 'starting' ||
   agent.currentTurnId !== null || (agent.capacityRetryAt ?? null) !== null
 
+/** Whether a parsed record may be pruned at `now`: a valid job running nothing, last written more than `maxAgeMs` before. */
+const isPrunable = (agent, name, now, maxAgeMs) =>
+  validAgent(agent) && name === `${agent.id}.json` && !isRunning(agent) && now - agent.updatedAt > maxAgeMs
+
 /**
  * Removes the records of jobs that run nothing and were last written more than `maxAgeMs` ago, and
  * temporary files of writes cut off that long ago; returns the removed file names. A record this
- * build cannot read (damaged, or written by a newer build) stays. A record rewritten meanwhile
- * (its file is newer than the cutoff) stays too.
+ * build cannot read (damaged, or written by a newer build) stays. Another session may rename a new
+ * record over one between its read and its removal, so a record is first moved aside (atomically),
+ * read again, and put back when the moved copy no longer qualifies (a write landed meanwhile).
  */
 export function pruneAgents(dir = registryDir, now = Date.now(), maxAgeMs = RECORD_MAX_AGE_MS) {
   if (!fs.existsSync(dir)) return []
   const removed = []
-  const isOld = file => now - fs.statSync(file).mtimeMs > maxAgeMs
   for (const name of fs.readdirSync(dir)) {
     const file = path.join(dir, name)
     try {
-      if (name.endsWith('.tmp')) {
-        if (isOld(file)) {
+      if (name.endsWith('.tmp') || name.endsWith('.prune')) {
+        if (now - fs.statSync(file).mtimeMs > maxAgeMs) {
           fs.unlinkSync(file)
           removed.push(name)
         }
         continue
       }
-      if (!name.endsWith('.json')) continue
-      const agent = JSON.parse(fs.readFileSync(file, 'utf8'))
-      if (!validAgent(agent) || name !== `${agent.id}.json`) continue
-      if (isRunning(agent) || now - agent.updatedAt <= maxAgeMs || !isOld(file)) continue
-      fs.unlinkSync(file)
-      removed.push(name)
+      if (!name.endsWith('.json') || !isPrunable(JSON.parse(fs.readFileSync(file, 'utf8')), name, now, maxAgeMs)) continue
+      const moved = `${file}.${randomUUID()}.prune`
+      fs.renameSync(file, moved)
+      let held = null
+      try {
+        held = JSON.parse(fs.readFileSync(moved, 'utf8'))
+      } catch {}
+      if (held !== null && isPrunable(held, name, now, maxAgeMs)) {
+        fs.unlinkSync(moved)
+        removed.push(name)
+        continue
+      }
+      // A newer write moved aside: back in place, unless a still newer one took the name already.
+      try {
+        fs.linkSync(moved, file)
+        fs.unlinkSync(moved)
+      } catch (error) {
+        if (error.code === 'EEXIST') fs.unlinkSync(moved)
+        else fs.renameSync(moved, file)
+      }
     } catch (error) {
       // One record that cannot be read or removed must not stop the others' pruning or the registry.
-      if (error.code !== 'ENOENT') process.stderr.write(`codex registry: cannot prune ${name}: ${error.message}\n`)
+      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) process.stderr.write(`codex registry: cannot prune ${name}: ${error.message}\n`)
     }
   }
   return removed
