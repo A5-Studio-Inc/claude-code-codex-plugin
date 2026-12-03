@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.18-a5.2
+
+Fixed:
+
+- A configured `nodePath` that does not exist on this machine no longer leaves the bridge to PATH alone. A settings file shared between machines can name a node only some of them have (an nvm path), and under launchd PATH has no node, so the bridge failed with "node" not found. The plugin now tries `/usr/local/bin/node`, then `/opt/homebrew/bin/node`, then PATH as before; a configured path that exists wins unchanged, and an empty setting still means PATH. The debug log names the node chosen and why (`codex bridge: node <path>: <reason>`). The plugin API reports no permission bits, so a configured file that exists but is not executable is still used and fails at the spawn, as before.
+
 ## 1.0.18-a5.1
 
 A5 Studio fork of 1.0.18 (see "Keeping in sync" in the README).
