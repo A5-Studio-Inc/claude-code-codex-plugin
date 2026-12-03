@@ -2,7 +2,7 @@ import type { On, SessionMessage, TurnStepChunk, TurnStepResult } from 'claude-c
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 
-import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, bridgeTarget, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, listText, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure, RECORD_MAX_AGE_MS } from '../hooks/model'
+import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, bridgeTarget, chooseNode, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, listText, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure, RECORD_MAX_AGE_MS } from '../hooks/model'
 import type { CodexAgent } from '../types'
 
 // A fake bridge: the relay's stdout is a queue the test pushes NDJSON into,
@@ -66,6 +66,8 @@ type Fake = {
   shown: string[]
   /** Every ui.log line but debug ones. */
   logs: string[]
+  /** The debug ui.log lines. */
+  debugLogs: string[]
   /** What model/list answers: [id, efforts], in any order. */
   models: [string, string[]][]
   clock: MockClock
@@ -135,6 +137,7 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
     targets: [],
     shown: [],
     logs: [],
+    debugLogs: [],
     models: [
       ['gpt-6-luna', EFFORTS],
       ['gpt-6.1-sol', [...EFFORTS, 'ultra']],
@@ -193,6 +196,7 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
   on('ui.log', (_$, e) => {
     if (e.to === 'transcript') fake.shown.push(e.text)
     if (e.to !== 'debug') fake.logs.push(e.text)
+    else fake.debugLogs.push(e.text)
     return { value: undefined }
   })
   on('ui.toast', (_$, e) => {
@@ -402,6 +406,45 @@ test('configured binaries missing from disk fall back to node and codex on PATH'
   await start($, fake)
   expect(fake.argv[0]).toBe('node')
   expect(fake.argv[2]).toBe('codex')
+  done(fake)
+})
+
+const NVM_NODE = '/Users/someone/.nvm/versions/node/v26.12.0/bin/node'
+
+test('chooseNode: a configured node on disk wins, else /usr/local/bin/node, then /opt/homebrew/bin/node, then PATH', async () => {
+  const on = (...paths: string[]) => async (path: string) => paths.includes(path)
+  const all = on(NVM_NODE, '/usr/local/bin/node', NODE_DEFAULT)
+  expect((await chooseNode(NVM_NODE, all)).path).toBe(NVM_NODE)
+  expect((await chooseNode(NVM_NODE, all)).reason).toBe(`the configured nodePath ${NVM_NODE}`)
+  const usrLocal = await chooseNode(NVM_NODE, on('/usr/local/bin/node', NODE_DEFAULT))
+  expect(usrLocal.path).toBe('/usr/local/bin/node')
+  expect(usrLocal.reason).toBe(`the configured nodePath ${NVM_NODE} does not exist, so /usr/local/bin/node`)
+  expect((await chooseNode(NVM_NODE, on(NODE_DEFAULT))).path).toBe(NODE_DEFAULT)
+  const path = await chooseNode(NVM_NODE, on())
+  expect(path.path).toBe('node')
+  expect(path.reason).toContain('node comes from PATH')
+  // The default setting itself missing: /usr/local/bin/node, and the default is not asked twice.
+  const asked: string[] = []
+  const missing = await chooseNode(NODE_DEFAULT, async p => (asked.push(p), p === '/usr/local/bin/node'))
+  expect(missing.path).toBe('/usr/local/bin/node')
+  expect(asked).toEqual([NODE_DEFAULT, '/usr/local/bin/node'])
+  // An empty setting still means PATH, with no fallback.
+  expect((await chooseNode('  ', all)).path).toBe('node')
+})
+
+test('a configured nodePath missing from disk runs the bridge on /usr/local/bin/node and logs why', { options: { nodePath: NVM_NODE } }, async ($, on) => {
+  const fake = fakeBridge(on, {}, { '/usr/local/bin/node': '', [NODE_DEFAULT]: '' })
+  await start($, fake)
+  expect(fake.argv[0]).toBe('/usr/local/bin/node')
+  expect(fake.debugLogs).toContain(`codex bridge: node /usr/local/bin/node: the configured nodePath ${NVM_NODE} does not exist, so /usr/local/bin/node`)
+  done(fake)
+})
+
+test('a configured nodePath on disk runs the bridge unchanged', { options: { nodePath: NVM_NODE } }, async ($, on) => {
+  const fake = fakeBridge(on, {}, { [NVM_NODE]: '', '/usr/local/bin/node': '' })
+  await start($, fake)
+  expect(fake.argv[0]).toBe(NVM_NODE)
+  expect(fake.debugLogs).toContain(`codex bridge: node ${NVM_NODE}: the configured nodePath ${NVM_NODE}`)
   done(fake)
 })
 

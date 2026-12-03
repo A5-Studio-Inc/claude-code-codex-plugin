@@ -28,6 +28,7 @@ import {
   approvalOptions,
   approvalQuestion,
   autoReviewDigest,
+  chooseNode,
   AWAIT_TOOL,
   HANDBACK_TOOL,
   WRAPPER_MODEL,
@@ -339,7 +340,9 @@ async function startBridge($: Engine): Promise<void> {
   // Kept in $.state so a reload reattaches to the same daemon; a restart starts a new one.
   const fresh = crypto.randomUUID().replaceAll('-', '').slice(0, 16)
   const key = (await update($, bridgeKeyAtom, held => held ?? fresh)) as string
-  const node = await resolveBinary($, settings.nodePath, 'node')
+  const choice = await chooseNode(settings.nodePath, path => $.fs.exists(path))
+  $.ui.log(`codex bridge: node ${choice.path}: ${choice.reason}`, { to: 'debug' })
+  const node = choice.path
   nodeBinary = node
   const codex = await resolveBinary($, settings.codexPath, 'codex')
   const argv = [node, `${$.plugin.root}/scripts/bridge.mjs`, codex, key]

@@ -142,6 +142,33 @@ export const withoutPreloads = (value: string, missing: ReadonlySet<string>): st
   return kept.map(token => (/[\s"]/.test(token) ? `"${token.replace(/(["\\])/g, '\\$1')}"` : token)).join(' ')
 }
 
+/**
+ * Where node is looked for when the configured nodePath is set but not on disk, in order, before PATH. A settings file
+ * shared between machines can name a node that only some of them have (an nvm path, say), and under launchd PATH has
+ * no node at all.
+ */
+export const NODE_FALLBACKS: readonly string[] = ['/usr/local/bin/node', '/opt/homebrew/bin/node']
+
+/** The node the bridge runs on, and why: bare `node` means the spawn looks it up on PATH. */
+export type NodeChoice = { path: string; reason: string }
+
+/**
+ * Picks the node binary. A configured path on disk wins unchanged; an empty setting means PATH. A configured path
+ * missing from disk falls back to NODE_FALLBACKS in order, then PATH. The plugin API reports no permission bits, so
+ * "on disk" is all that is checked: a file that is there but not executable fails at the spawn, as before.
+ */
+export async function chooseNode(configured: string, exists: (path: string) => Promise<boolean>): Promise<NodeChoice> {
+  const setting = configured.trim()
+  if (setting === '') return { path: 'node', reason: 'nodePath is empty, so node comes from PATH' }
+  if (await exists(setting)) return { path: setting, reason: `the configured nodePath ${setting}` }
+  for (const fallback of NODE_FALLBACKS) {
+    if (fallback !== setting && (await exists(fallback))) {
+      return { path: fallback, reason: `the configured nodePath ${setting} does not exist, so ${fallback}` }
+    }
+  }
+  return { path: 'node', reason: `neither the configured nodePath ${setting} nor ${NODE_FALLBACKS.join(' nor ')} exists, so node comes from PATH` }
+}
+
 /** What to do about a bridge that would not start; every codex call tries again. */
 export const BRIDGE_ADVICE =
   'The next codex call or Agent spawn starts the bridge again. If this repeats, check the plugin\'s nodePath and codexPath settings (and NODE_OPTIONS), then /reload-plugins.'

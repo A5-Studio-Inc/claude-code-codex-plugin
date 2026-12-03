@@ -1,6 +1,6 @@
 {
   "name": "codex",
-  "version": "1.0.18-a5.1",
+  "version": "1.0.18-a5.2",
   "author": {
     "name": "SSS135"
   },
@@ -16,7 +16,7 @@
     "nodePath": {
       "type": "string",
       "title": "Node binary",
-      "description": "Node 18+ used to run the bridge process. When this path is empty or does not exist, `node` is looked up on PATH.",
+      "description": "Node 18+ used to run the bridge process. When this path is empty, `node` is looked up on PATH. When it does not exist, /usr/local/bin/node, then /opt/homebrew/bin/node, else `node` on PATH.",
       "default": "/opt/homebrew/bin/node"
     },
     "defaultEffort": {
