@@ -29,6 +29,10 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (process.env.FAKE_CODEX_LOG) fs.appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify({ method: message.method, params: message.params }) + '\\n')
   if (message.method === 'test/exit') process.exit(0)
   if (message.method === 'test/emit') message.params.messages.forEach(send)
+  if (message.method === 'thread/start' && message.params.sandbox) {
+    send({ id: message.id, result: { thread: { id: message.params.cwd } } })
+    return
+  }
   if (message.id !== undefined) send({ id: message.id, result: {} })
 }).on('close', () => process.exit(0))
 `
@@ -464,5 +468,52 @@ test("releasing a job's thread unsubscribes its sub-agents at any depth, a runni
   } finally {
     await stop()
     fs.rmSync(path.dirname(requests), { recursive: true, force: true, maxRetries: 5 })
+  }
+})
+
+test('workspace jobs get separate writable TMPDIRs, release them, and recreate scratch on resume', async () => {
+  const requests = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-job-test-')), 'requests')
+  const { address, stop } = await startDaemon({ FAKE_CODEX_LOG: requests })
+  const rpc = (method, params) => call(address, 'POST', '/rpc', { method, params })
+  const lastRequest = () => JSON.parse(fs.readFileSync(requests, 'utf8').trim().split('\n').at(-1)).params
+  try {
+    const start = async threadId => {
+      await rpc('thread/start', { sandbox: 'workspace-write', cwd: threadId, config: { mcp_servers: {} } })
+      const { config } = lastRequest()
+      assert.deepEqual(config.mcp_servers, {})
+      const scratch = config['shell_environment_policy.set.TMPDIR']
+      assert.deepEqual(config['sandbox_workspace_write.writable_roots'], [scratch])
+      assert.equal(config['sandbox_workspace_write.exclude_slash_tmp'], true)
+      assert.equal(config['sandbox_workspace_write.exclude_tmpdir_env_var'], true)
+      if (process.platform !== 'win32') assert.equal(fs.statSync(scratch).mode & 0o777, 0o700)
+      return scratch
+    }
+    const first = await start('first')
+    const second = await start('second')
+    assert.notEqual(first, second)
+    fs.writeFileSync(path.join(first, 'result'), 'temporary')
+    await rpc('turn/start', { threadId: 'first', sandboxPolicy: { type: 'workspaceWrite', writableRoots: [], networkAccess: false } })
+    assert.deepEqual(lastRequest().sandboxPolicy, {
+      type: 'workspaceWrite', writableRoots: [first], networkAccess: false, excludeSlashTmp: true, excludeTmpdirEnvVar: true,
+    })
+    await rpc('test/emit', { messages: [
+      note('item/started', { threadId: 'first', item: { type: 'subAgentActivity', kind: 'started', agentThreadId: 'child' } }),
+      note('turn/started', { threadId: 'child', turn: { id: 'child-turn' } }),
+    ] })
+    await rpc('thread/unsubscribe', { threadId: 'first' })
+    assert.equal(fs.existsSync(first), true)
+    await rpc('test/emit', { messages: [turn('child', 'child-turn', 'completed')] })
+    assert.equal(fs.existsSync(first), false)
+    assert.equal(fs.existsSync(second), true)
+    await rpc('thread/resume', { threadId: 'first', sandbox: 'workspace-write' })
+    assert.equal(lastRequest().config['shell_environment_policy.set.TMPDIR'], first)
+    assert.deepEqual(fs.readdirSync(first), [])
+    await rpc('test/emit', { messages: [note('thread/closed', { threadId: 'first' })] })
+    assert.equal(fs.existsSync(first), false)
+    await stop()
+    assert.equal(fs.existsSync(second), false)
+  } finally {
+    await stop()
+    fs.rmSync(path.dirname(requests), { recursive: true, force: true })
   }
 })

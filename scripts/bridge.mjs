@@ -362,6 +362,27 @@ async function daemon(codexPath, dir) {
   const active = new Map() // threadId -> running turnId
   const lastTurn = new Map() // threadId -> last completed turn
   const subAgents = new Map() // threadId -> Set of the sub-agent threads it spawned (Codex's spawn_agent)
+  let scratchBase
+  const scratchByThread = new Map() // Keep the pathname until Codex unloads the thread's environment.
+  const releasedScratch = new Set()
+  const removeScratch = scratch => {
+    if (!scratch) return
+    try {
+      fs.rmSync(scratch, { recursive: true, force: true })
+    } catch (error) {
+      log(`cannot remove job scratch ${scratch}: ${error.message}`)
+    }
+  }
+  const releaseScratch = threadId => {
+    const scratch = scratchByThread.get(threadId)
+    if (!scratch) return
+    if (active.has(threadId) || [...descendants(threadId)].some(child => active.has(child))) {
+      releasedScratch.add(threadId)
+      return
+    }
+    releasedScratch.delete(threadId)
+    removeScratch(scratch)
+  }
   const releaseAtTurnEnd = new Set() // sub-agent threads of a released job, unsubscribed once their running turn ends
   const failedHolds = new Map() // threadId -> timer of a failed turn/completed held back
   const waiters = new Map() // threadId -> Set<(value) => void>
@@ -441,6 +462,10 @@ async function daemon(codexPath, dir) {
       clearTimeout(failedHolds.get(params.threadId))
       failedHolds.delete(params.threadId)
     }
+    if (method === 'thread/closed') {
+      releaseScratch(params.threadId)
+      if (!releasedScratch.has(params.threadId)) scratchByThread.delete(params.threadId)
+    }
     if (method === 'turn/started' && params.turn?.id) active.set(params.threadId, params.turn.id)
     // Work after the thread's turn ended: follow it as a running turn again.
     if (method.startsWith('item/') && !isSubAgentNote && typeof params.turnId === 'string' && !active.has(params.threadId)) active.set(params.threadId, params.turnId)
@@ -482,6 +507,7 @@ async function daemon(codexPath, dir) {
       void rpc('thread/unsubscribe', { threadId: params.threadId })
       releaseSubAgents(params.threadId)
     }
+    for (const threadId of releasedScratch) releaseScratch(threadId)
     lastTurn.set(params.threadId, params.turn)
     lastUse = Date.now()
     emit({ type: 'notification', method: 'turn/completed', params })
@@ -512,7 +538,10 @@ async function daemon(codexPath, dir) {
     } catch {}
   }
 
+  let shuttingDown = false
   const shutdown = async (code, reason) => {
+    if (shuttingDown) return
+    shuttingDown = true
     log(`shutting down: ${reason}; ${active.size} turn(s) running`)
     const stopping = stopCodex(codex)
     cleanup()
@@ -520,6 +549,7 @@ async function daemon(codexPath, dir) {
     if (subscriber) subscriber.end()
     subscriber = null
     await stopping
+    removeScratch(scratchBase)
     setTimeout(() => process.exit(code), 100)
   }
 
@@ -541,6 +571,8 @@ async function daemon(codexPath, dir) {
   }, WATCH_MS)
 
   codex.on('exit', async (code, signal) => {
+    if (shuttingDown) return
+    shuttingDown = true
     log(`codex app-server exited (code ${code}, signal ${signal})${stderrTail.length ? `; stderr: ${stderrTail.slice(-3).join(' | ').slice(-500)}` : ''}`)
     emit({ type: 'exit', code, signal, stderrTail })
     for (const { resolve, timer } of pending.values()) {
@@ -551,6 +583,7 @@ async function daemon(codexPath, dir) {
     cleanup()
     // Its MCP servers may outlive it: end what is left of its process group.
     await stopCodex(codex)
+    removeScratch(scratchBase)
     setTimeout(() => process.exit(code ?? 1), 100)
   })
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => shutdown(0, `${signal} received`))
@@ -611,12 +644,51 @@ async function daemon(codexPath, dir) {
       const body = await readBody(req)
       if (url.pathname === '/rpc') {
         if (typeof body.method !== 'string') return sendJson(res, 400, { error: { message: 'method required' } })
-        const answer = await rpc(body.method, body.params, body.timeoutMs ?? 60_000)
-        const threadId = body.params?.threadId
+        const params = body.params
+        const threadId = params?.threadId
+        const loadsJob = ['thread/start', 'thread/resume'].includes(body.method) && typeof params?.sandbox === 'string'
+        let scratch = scratchByThread.get(threadId)
+        const newScratch = loadsJob && !scratch
+        if (loadsJob) {
+          if (newScratch) {
+            scratchBase ??= fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cxb-jobs-'))
+            scratch = fs.mkdtempSync(path.join(scratchBase, 'job-'))
+          } else if (!fs.existsSync(scratch)) {
+            fs.mkdirSync(scratch, { mode: 0o700 })
+          }
+          params.config = {
+            ...params.config,
+            'shell_environment_policy.set.TMPDIR': scratch,
+            ...(IS_WINDOWS ? { 'shell_environment_policy.set.TMP': scratch, 'shell_environment_policy.set.TEMP': scratch } : {}),
+            ...(params.sandbox === 'workspace-write' ? {
+              'sandbox_workspace_write.exclude_slash_tmp': true,
+              'sandbox_workspace_write.exclude_tmpdir_env_var': true,
+              'sandbox_workspace_write.writable_roots': [scratch],
+            } : {}),
+          }
+          releasedScratch.delete(threadId)
+        }
+        if (body.method === 'turn/start' && params?.sandboxPolicy?.type === 'workspaceWrite') {
+          params.sandboxPolicy = {
+            ...params.sandboxPolicy,
+            writableRoots: [...(params.sandboxPolicy.writableRoots ?? []), ...(scratch ? [scratch] : [])],
+            excludeTmpdirEnvVar: true,
+            excludeSlashTmp: true,
+          }
+        }
+        const answer = await rpc(body.method, params, body.timeoutMs ?? 60_000)
+        if (newScratch) {
+          const loadedThread = answer.result?.thread?.id ?? (body.method === 'thread/resume' && !answer.error ? threadId : undefined)
+          if (loadedThread) scratchByThread.set(loadedThread, scratch)
+          else removeScratch(scratch)
+        } else if (loadsJob && answer.error) releaseScratch(threadId)
         if (body.method === 'turn/start' && answer.result?.turn?.id && threadId) {
           active.set(threadId, answer.result.turn.id)
         }
-        if (body.method === 'thread/unsubscribe' && threadId) releaseSubAgents(threadId)
+        if (body.method === 'thread/unsubscribe' && threadId) {
+          releaseSubAgents(threadId)
+          if (!answer.error) releaseScratch(threadId)
+        }
         // A job working again keeps its sub-agents.
         if ((body.method === 'thread/resume' || body.method === 'turn/start') && threadId) {
           for (const child of descendants(threadId)) releaseAtTurnEnd.delete(child)
