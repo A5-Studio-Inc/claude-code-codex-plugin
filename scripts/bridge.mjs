@@ -107,6 +107,7 @@ const MESSAGE_CAP = 20_000
 const FAILED_HOLD_MS = Number(process.env.CODEX_BRIDGE_FAILED_HOLD_MS) || 30_000
 /** What a codex-msg delivery hands a waiting /wait. */
 const MAIL = Symbol('mail')
+const RPC_TIMEOUT = Symbol('RPC timeout')
 const SELF = fileURLToPath(import.meta.url)
 /** Names this bridge build: its path and its code. */
 const BUILD = createHash('sha256').update(SELF).update(fs.readFileSync(SELF)).digest('hex').slice(0, 8)
@@ -362,6 +363,76 @@ async function daemon(codexPath, dir) {
   const active = new Map() // threadId -> running turnId
   const lastTurn = new Map() // threadId -> last completed turn
   const subAgents = new Map() // threadId -> Set of the sub-agent threads it spawned (Codex's spawn_agent)
+  let scratchBase
+  const scratchByThread = new Map() // Keep the pathname until Codex unloads the thread's environment.
+  const ownedScratch = new Set()
+  const releasedScratch = new Set()
+  const directoryIdentity = dir => {
+    const info = fs.lstatSync(dir, { bigint: true })
+    if (!info.isDirectory() || fs.realpathSync(dir) !== dir) throw new Error(`unsafe scratch directory: ${dir}`)
+    return { dev: info.dev, ino: info.ino }
+  }
+  const verifyDirectory = ({ dir, identity }) => {
+    const current = directoryIdentity(dir)
+    if (!identity || current.dev !== identity.dev || current.ino !== identity.ino) {
+      throw new Error(`scratch directory identity changed: ${dir}`)
+    }
+  }
+  const verifyScratch = scratch => {
+    verifyDirectory(scratchBase)
+    if (path.dirname(scratch.dir) !== scratchBase.dir) throw new Error(`scratch escaped its parent: ${scratch.dir}`)
+    verifyDirectory(scratch)
+  }
+  const ensureScratch = existing => {
+    if (!scratchBase) {
+      const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cxb-jobs-'))
+      scratchBase = { dir, identity: directoryIdentity(dir) }
+    }
+    verifyDirectory(scratchBase)
+    if (existing?.identity) {
+      verifyScratch(existing)
+      return existing
+    }
+    // A loaded thread can retain its old environment. Reserve its old name, and let atomic mkdir refuse
+    // anything another process has put there since release.
+    const scratch = existing ?? { dir: fs.mkdtempSync(path.join(scratchBase.dir, 'job-')) }
+    if (existing) fs.mkdirSync(scratch.dir, { mode: 0o700 })
+    scratch.identity = directoryIdentity(scratch.dir)
+    ownedScratch.add(scratch)
+    return scratch
+  }
+  const removeScratch = scratch => {
+    if (!scratch?.identity) return
+    try {
+      verifyScratch(scratch)
+      fs.rmSync(scratch.dir, { recursive: true })
+      scratch.identity = undefined
+      ownedScratch.delete(scratch)
+    } catch (error) {
+      log(`cannot remove job scratch ${scratch.dir}: ${error.message}`)
+    }
+  }
+  const removeAllScratch = () => {
+    for (const scratch of ownedScratch) removeScratch(scratch)
+    if (!scratchBase) return
+    try {
+      verifyDirectory(scratchBase)
+      // A substituted child belongs to whoever placed it. Never walk the base recursively.
+      fs.rmdirSync(scratchBase.dir)
+    } catch (error) {
+      log(`cannot remove scratch parent ${scratchBase.dir}: ${error.message}`)
+    }
+  }
+  const releaseScratch = threadId => {
+    const scratch = scratchByThread.get(threadId)
+    if (!scratch) return
+    if (scratch.awaitingResume || active.has(threadId) || [...descendants(threadId)].some(child => active.has(child))) {
+      releasedScratch.add(threadId)
+      return
+    }
+    releasedScratch.delete(threadId)
+    removeScratch(scratch)
+  }
   const releaseAtTurnEnd = new Set() // sub-agent threads of a released job, unsubscribed once their running turn ends
   const failedHolds = new Map() // threadId -> timer of a failed turn/completed held back
   const waiters = new Map() // threadId -> Set<(value) => void>
@@ -400,7 +471,7 @@ async function daemon(codexPath, dir) {
       const id = nextId++
       const timer = setTimeout(() => {
         pending.delete(id)
-        resolve({ error: { code: -32000, message: `${method} timed out after ${timeoutMs} ms` } })
+        resolve({ [RPC_TIMEOUT]: true, error: { code: -32000, message: `${method} timed out after ${timeoutMs} ms` } })
       }, timeoutMs)
       pending.set(id, { resolve, timer })
       writeCodex(params === undefined ? { id, method } : { id, method, params })
@@ -441,6 +512,12 @@ async function daemon(codexPath, dir) {
       clearTimeout(failedHolds.get(params.threadId))
       failedHolds.delete(params.threadId)
     }
+    if (method === 'thread/closed') {
+      const scratch = scratchByThread.get(params.threadId)
+      if (scratch) scratch.awaitingResume = false
+      releaseScratch(params.threadId)
+      if (!releasedScratch.has(params.threadId)) scratchByThread.delete(params.threadId)
+    }
     if (method === 'turn/started' && params.turn?.id) active.set(params.threadId, params.turn.id)
     // Work after the thread's turn ended: follow it as a running turn again.
     if (method.startsWith('item/') && !isSubAgentNote && typeof params.turnId === 'string' && !active.has(params.threadId)) active.set(params.threadId, params.turnId)
@@ -478,10 +555,13 @@ async function daemon(codexPath, dir) {
 
   const endTurn = params => {
     active.delete(params.threadId)
+    const scratch = scratchByThread.get(params.threadId)
+    if (scratch) scratch.awaitingResume = false
     if (releaseAtTurnEnd.delete(params.threadId)) {
       void rpc('thread/unsubscribe', { threadId: params.threadId })
       releaseSubAgents(params.threadId)
     }
+    for (const threadId of releasedScratch) releaseScratch(threadId)
     lastTurn.set(params.threadId, params.turn)
     lastUse = Date.now()
     emit({ type: 'notification', method: 'turn/completed', params })
@@ -512,7 +592,10 @@ async function daemon(codexPath, dir) {
     } catch {}
   }
 
+  let shuttingDown = false
   const shutdown = async (code, reason) => {
+    if (shuttingDown) return
+    shuttingDown = true
     log(`shutting down: ${reason}; ${active.size} turn(s) running`)
     const stopping = stopCodex(codex)
     cleanup()
@@ -520,6 +603,7 @@ async function daemon(codexPath, dir) {
     if (subscriber) subscriber.end()
     subscriber = null
     await stopping
+    removeAllScratch()
     setTimeout(() => process.exit(code), 100)
   }
 
@@ -541,6 +625,8 @@ async function daemon(codexPath, dir) {
   }, WATCH_MS)
 
   codex.on('exit', async (code, signal) => {
+    if (shuttingDown) return
+    shuttingDown = true
     log(`codex app-server exited (code ${code}, signal ${signal})${stderrTail.length ? `; stderr: ${stderrTail.slice(-3).join(' | ').slice(-500)}` : ''}`)
     emit({ type: 'exit', code, signal, stderrTail })
     for (const { resolve, timer } of pending.values()) {
@@ -551,6 +637,7 @@ async function daemon(codexPath, dir) {
     cleanup()
     // Its MCP servers may outlive it: end what is left of its process group.
     await stopCodex(codex)
+    removeAllScratch()
     setTimeout(() => process.exit(code ?? 1), 100)
   })
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => shutdown(0, `${signal} received`))
@@ -611,12 +698,56 @@ async function daemon(codexPath, dir) {
       const body = await readBody(req)
       if (url.pathname === '/rpc') {
         if (typeof body.method !== 'string') return sendJson(res, 400, { error: { message: 'method required' } })
-        const answer = await rpc(body.method, body.params, body.timeoutMs ?? 60_000)
-        const threadId = body.params?.threadId
+        const params = body.params
+        const threadId = params?.threadId
+        const loadsJob = ['thread/start', 'thread/resume'].includes(body.method) && typeof params?.sandbox === 'string'
+        let scratch = scratchByThread.get(threadId)
+        const newScratch = loadsJob && !scratch
+        if (loadsJob) {
+          scratch = ensureScratch(scratch)
+          const dir = scratch.dir
+          params.config = {
+            ...params.config,
+            'shell_environment_policy.set.TMPDIR': dir,
+            ...(IS_WINDOWS ? { 'shell_environment_policy.set.TMP': dir, 'shell_environment_policy.set.TEMP': dir } : {}),
+            ...(params.sandbox === 'workspace-write' ? {
+              'sandbox_workspace_write.exclude_slash_tmp': true,
+              'sandbox_workspace_write.exclude_tmpdir_env_var': true,
+              'sandbox_workspace_write.writable_roots': [dir],
+            } : {}),
+          }
+        }
+        if (body.method === 'turn/start' && scratch) verifyScratch(scratch)
+        if (body.method === 'turn/start' && params?.sandboxPolicy?.type === 'workspaceWrite') {
+          params.sandboxPolicy = {
+            ...params.sandboxPolicy,
+            writableRoots: [...(params.sandboxPolicy.writableRoots ?? []), ...(scratch ? [scratch.dir] : [])],
+            excludeTmpdirEnvVar: true,
+            excludeSlashTmp: true,
+          }
+        }
+        const answer = await rpc(body.method, params, body.timeoutMs ?? 60_000)
+        if (loadsJob && answer[RPC_TIMEOUT]) {
+          // The server can still use this request's config after we stop waiting.
+          if (threadId) {
+            scratch.awaitingResume = true
+            scratchByThread.set(threadId, scratch)
+            releasedScratch.add(threadId)
+          }
+        } else if (loadsJob && !answer.error) {
+          const loadedThread = answer.result?.thread?.id ?? threadId
+          scratch.awaitingResume = false
+          releasedScratch.delete(threadId)
+          if (loadedThread) scratchByThread.set(loadedThread, scratch)
+          else removeScratch(scratch)
+        } else if (newScratch) removeScratch(scratch)
         if (body.method === 'turn/start' && answer.result?.turn?.id && threadId) {
           active.set(threadId, answer.result.turn.id)
         }
-        if (body.method === 'thread/unsubscribe' && threadId) releaseSubAgents(threadId)
+        if (body.method === 'thread/unsubscribe' && threadId) {
+          releaseSubAgents(threadId)
+          if (!answer.error) releaseScratch(threadId)
+        }
         // A job working again keeps its sub-agents.
         if ((body.method === 'thread/resume' || body.method === 'turn/start') && threadId) {
           for (const child of descendants(threadId)) releaseAtTurnEnd.delete(child)

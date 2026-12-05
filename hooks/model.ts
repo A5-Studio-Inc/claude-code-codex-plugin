@@ -313,7 +313,7 @@ export const sandboxMode = (sandbox: CodexSandbox): string =>
 export const sandboxPolicy = (sandbox: CodexSandbox): Record<string, unknown> => {
   if (sandbox === 'read-only') return { type: 'readOnly', networkAccess: false }
   if (sandbox === 'full-access') return { type: 'dangerFullAccess' }
-  return { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+  return { type: 'workspaceWrite', writableRoots: [], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true }
 }
 
 /** ask: the person decides; auto: Codex's reviewer (--approve-for-me); never and yolo: no escalation. */

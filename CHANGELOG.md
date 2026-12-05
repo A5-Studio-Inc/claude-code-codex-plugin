@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.18-a5.4
+
+- Verify job scratch identity before reuse and removal, and retain scratch if a resume timed out while the app-server could still be loading it (PLAT-320).
+
+## 1.0.18-a5.3
+
+- Give each Codex job private temporary storage and exclude shared temp paths from workspace-write turns (PLAT-320).
+
 ## 1.0.18-a5.2
 
 Fixed:
