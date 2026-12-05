@@ -29,6 +29,10 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (process.env.FAKE_CODEX_LOG) fs.appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify({ method: message.method, params: message.params }) + '\\n')
   if (message.method === 'test/exit') process.exit(0)
   if (message.method === 'test/emit') message.params.messages.forEach(send)
+  if (message.method === 'thread/resume' && message.params.threadId.startsWith('slow-')) {
+    setTimeout(() => send({ id: message.id, result: { thread: { id: message.params.threadId } } }), 150)
+    return
+  }
   if (message.method === 'thread/start' && message.params.sandbox) {
     send({ id: message.id, result: { thread: { id: message.params.cwd } } })
     return
@@ -515,5 +519,80 @@ test('workspace jobs get separate writable TMPDIRs, release them, and recreate s
   } finally {
     await stop()
     fs.rmSync(path.dirname(requests), { recursive: true, force: true })
+  }
+})
+
+test('scratch cleanup and resume refuse replaced job directories and symlink parents', async () => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-replace-test-'))
+  const requests = path.join(fixture, 'requests')
+  const { address, stop } = await startDaemon({ FAKE_CODEX_LOG: requests, TMPDIR: fixture, TMP: fixture, TEMP: fixture })
+  const rpc = (method, params) => call(address, 'POST', '/rpc', { method, params })
+  const forwarded = () => fs.readFileSync(requests, 'utf8').trim().split('\n').map(JSON.parse)
+  try {
+    const start = async id => {
+      await rpc('thread/start', { sandbox: 'workspace-write', cwd: id })
+      return forwarded().at(-1).params.config['shell_environment_policy.set.TMPDIR']
+    }
+    const scratch = await start('job')
+    fs.renameSync(scratch, scratch + '-original')
+    fs.mkdirSync(scratch)
+    const sentinel = path.join(scratch, 'replacement')
+    fs.writeFileSync(sentinel, 'keep')
+    await rpc('thread/unsubscribe', { threadId: 'job' })
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep')
+    const replaced = await rpc('thread/resume', { sandbox: 'workspace-write', threadId: 'job' })
+    assert.match(replaced.error.message, /identity changed/)
+    const reserved = await start('reserved')
+    await rpc('thread/unsubscribe', { threadId: 'reserved' })
+    fs.mkdirSync(reserved)
+    fs.writeFileSync(path.join(reserved, 'keep'), 'reserved replacement')
+    const occupied = await rpc('thread/resume', { sandbox: 'workspace-write', threadId: 'reserved' })
+    assert.match(occupied.error.message, /EEXIST/)
+    assert.equal(forwarded().some(request => request.method === 'thread/resume'), false)
+
+    if (process.platform !== 'win32') {
+      const second = await start('second')
+      const parent = path.dirname(second)
+      fs.renameSync(parent, parent + '-original')
+      fs.symlinkSync(parent + '-original', parent, 'dir')
+      const aliased = await rpc('thread/resume', { sandbox: 'workspace-write', threadId: 'second' })
+      assert.match(aliased.error.message, /unsafe scratch directory/)
+      assert.equal(forwarded().some(request => request.method === 'thread/resume'), false)
+      await rpc('thread/unsubscribe', { threadId: 'second' })
+      assert.ok(fs.statSync(second).isDirectory())
+    }
+    await stop()
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep')
+  } finally {
+    await stop()
+    fs.rmSync(fixture, { recursive: true, force: true })
+  }
+})
+
+test('a timed-out resume keeps the scratch from cold and previously released threads until thread end', async () => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-timeout-test-'))
+  const requests = path.join(fixture, 'requests')
+  const { address, stop } = await startDaemon({ FAKE_CODEX_LOG: requests, TMPDIR: fixture, TMP: fixture, TEMP: fixture })
+  const rpc = (method, params, timeoutMs) => call(address, 'POST', '/rpc', { method, params, timeoutMs })
+  const scratch = () => JSON.parse(fs.readFileSync(requests, 'utf8').trim().split('\n').at(-1)).params
+    .config['shell_environment_policy.set.TMPDIR']
+  try {
+    await rpc('thread/start', { sandbox: 'workspace-write', cwd: 'slow-released' })
+    const released = scratch()
+    await rpc('thread/unsubscribe', { threadId: 'slow-released' })
+    assert.equal(fs.existsSync(released), false)
+    for (const threadId of ['slow-cold', 'slow-released']) {
+      const result = await rpc('thread/resume', { sandbox: 'workspace-write', threadId }, 40)
+      assert.match(result.error.message, /timed out/)
+      const temp = scratch()
+      assert.equal(fs.statSync(temp).mode & 0o700, 0o700)
+      await rpc('thread/unsubscribe', { threadId })
+      assert.ok(fs.existsSync(temp))
+      await rpc('test/emit', { messages: [note('thread/closed', { threadId })] })
+      assert.equal(fs.existsSync(temp), false)
+    }
+  } finally {
+    await stop()
+    fs.rmSync(fixture, { recursive: true, force: true })
   }
 })
