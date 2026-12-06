@@ -5,7 +5,7 @@
 
 import type { ToolSpec } from 'claude-code'
 
-import type { CodexAgent, CodexApprovals, CodexSandbox } from '../types'
+import type { AgentStateEntry, CodexAgent, CodexApprovals, CodexSandbox } from '../types'
 
 export type Settings = {
   codexPath: string
@@ -274,6 +274,38 @@ export const trim = (agents: Record<string, CodexAgent>): Record<string, CodexAg
   return Object.fromEntries(keep.map(agent => [agent.id, { ...agent, ...SNAPSHOT_BLANKS, lastMessage: clip(agent.lastMessage, MAX_SNAPSHOT_MESSAGE) }]))
 }
 
+export const MAX_FINISHED_IN_STATE = 40
+const STATE_HISTORY_BUDGET = 2 * 1024 * 1024
+const MAX_STATE_ENTRY = 16 * 1024
+
+/**
+ * Keep every live job and the newest finished jobs. Keep at most half the host's
+ * 4 MiB for job state, budgeting the serialized JSON (including escaped text).
+ * A large record leaves just a preview in state. Its full record stays in the
+ * working set and the registry, which rehydrates it on reload.
+ */
+export function boundAgentState(agents: Record<string, CodexAgent>): {
+  kept: Record<string, CodexAgent>; state: Record<string, AgentStateEntry>
+} {
+  const list = Object.values(agents)
+  const finished = list.filter(agent => !isLive(agent))
+    .sort((a, b) => b.updatedAt - a.updatedAt || b.turnEndedAt - a.turnEndedAt || b.startedAt - a.startedAt)
+  const keep = [...list.filter(isLive), ...finished.slice(0, MAX_FINISHED_IN_STATE)]
+  const share = Math.min(MAX_STATE_ENTRY, Math.floor((STATE_HISTORY_BUDGET - 2) / (keep.length || 1)))
+  const state = Object.fromEntries(keep.map(agent => {
+    // The key, colon and comma also count. One character can take six in JSON.
+    const budget = share - JSON.stringify(agent.id).length - 2
+    const { id, status, updatedAt } = agent
+    const preview = { id, status, updatedAt, lastMessage: '', preview: true as const }
+    const room = Math.max(0, Math.floor((budget - JSON.stringify(preview).length) / 6))
+    const entry = JSON.stringify(agent).length <= budget ? agent : {
+      ...preview, lastMessage: room >= 3 ? clip(agent.lastMessage, room) : '',
+    }
+    return [id, entry]
+  }))
+  return { kept: Object.fromEntries(keep.map(agent => [agent.id, agent])), state }
+}
+
 /**
  * Whether a write changes what recovery reads (status, turn ids, thread, session, hand-back, outbox...).
  * The latest message alone does not count: the snapshot written as the turn ends carries its final one.
@@ -283,12 +315,19 @@ export const snapshotChanged = (before: CodexAgent, after: CodexAgent): boolean 
   return key(before) !== key(after)
 }
 
-export const findIn = (agents: Record<string, CodexAgent>, ref: string): CodexAgent | undefined =>
-  agents[ref] ?? Object.values(agents).find(agent => agent.name === ref)
+/** A reused name goes to the live job first, then the newest spawn. An exact id always wins. */
+function namedJob(agents: Record<string, CodexAgent>, ref: string, sessionId?: string): CodexAgent | undefined {
+  return Object.values(agents)
+    .filter(agent => agent.name === ref && (sessionId === undefined || agent.sessionId === sessionId))
+    .sort((a, b) => Number(isLive(b)) - Number(isLive(a)) || b.startedAt - a.startedAt || b.updatedAt - a.updatedAt)[0]
+}
+
+export const findIn = (agents: Record<string, CodexAgent>, ref: string, sessionId?: string): CodexAgent | undefined =>
+  agents[ref] ?? (sessionId === undefined ? undefined : namedJob(agents, ref, sessionId)) ?? namedJob(agents, ref)
 
 /** findIn for an address: by id any job, by name only one of this session (another session's job by that name is not its agent). */
 export const sessionJob = (agents: Record<string, CodexAgent>, sessionId: string, ref: string): CodexAgent | undefined =>
-  agents[ref] ?? Object.values(agents).find(agent => agent.sessionId === sessionId && agent.name === ref)
+  agents[ref] ?? namedJob(agents, ref, sessionId)
 
 export const byThread = (agents: Record<string, CodexAgent>, threadId: string): CodexAgent | undefined =>
   Object.values(agents).find(agent => agent.threadId === threadId)

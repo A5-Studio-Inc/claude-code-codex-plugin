@@ -24,10 +24,11 @@ test('separate sessions persist independently, survive registry-server restart, 
     startedAt: 1, turnStartedAt: 1, turnEndedAt: now, tokens: 0, digest: [], outbox: [],
     sandbox: 'workspace-write', approvals: 'ask', currentTurnId: null, lastTurnId: null, lastTurnStatus: null, error: null,
   })
+  const archived = { ...agent('a2', 'other-session'), name: 'archived', lastMessage: '0123456789'.repeat(10_000) }
   try {
     await Promise.all([
       call(first, 'write', { agent: agent('a1', 'old-session') }),
-      call(second, 'write', { agent: agent('a2', 'other-session') }),
+      call(second, 'write', { agent: archived }),
     ])
     assert.deepEqual(Object.keys(readAgents({ ids: ['a1', 'a2'] }, dir)).sort(), ['a1', 'a2'])
     first.server.closeAllConnections()
@@ -39,6 +40,7 @@ test('separate sessions persist independently, survive registry-server restart, 
     assert.equal(recovered.agents.a1.status, 'interrupted')
     assert.equal(recovered.agents.a2, undefined)
     assert.equal((await call(restarted, 'read', { ref: 'a2' })).agents.a2.threadId, 'thread-a2')
+    assert.equal((await call(restarted, 'read', { ref: archived.name })).agents.a2.lastMessage, archived.lastMessage)
     writeAgent({ ...agent('a1', 'old-session'), updatedAt: 1, status: 'running' }, dir)
     assert.equal(readAgents({ ids: ['a1'] }, dir).a1.status, 'interrupted')
     assert.deepEqual(fs.readdirSync(dir).sort(), ['a1.json', 'a2.json'])

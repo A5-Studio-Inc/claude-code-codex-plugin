@@ -60,10 +60,12 @@ export type CodexAgent = {
   sessionId: string
 }
 
+export type AgentStateEntry = CodexAgent | (Pick<CodexAgent, 'id' | 'status' | 'updatedAt' | 'lastMessage'> & { preview: true })
+
 declare module 'claude-code' {
   interface PluginState {
     codex: {
-      agents: Record<string, CodexAgent>
+      agents: Record<string, AgentStateEntry>
       /** Survives reloads: names this session's bridge daemon. */
       bridgeKey: string | null
     }

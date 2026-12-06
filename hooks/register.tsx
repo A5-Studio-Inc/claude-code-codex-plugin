@@ -43,6 +43,7 @@ import {
   type BridgeEvent,
   bridgeStopReason,
   bridgeTarget,
+  boundAgentState,
   byThread,
   codexVersionError,
   clip,
@@ -71,6 +72,7 @@ import {
   itemCompleted,
   itemStarted,
   LineBuffer,
+  MAX_FINISHED_IN_STATE,
   modelEffortError,
   nodeOptionPreloads,
   oldBuildNotice,
@@ -169,6 +171,45 @@ let askChain: Promise<unknown> = Promise.resolve()
 
 // ------------------------------------------------------------ registry
 
+type Agents = Record<string, CodexAgent>
+type WorkingSet = { sessionId: string; agents: Promise<Agents> }
+let workingSet: WorkingSet | undefined
+
+/** The full retained records for this session. Legacy full state records still seed recovery. */
+async function workingSetFor($: Engine): Promise<WorkingSet> {
+  const sessionId = await $.session.id()
+  if (workingSet?.sessionId === sessionId) return workingSet
+  const current = {
+    sessionId,
+    agents: read($, agentsAtom).then(state => Object.fromEntries(
+      Object.entries(state).filter((entry): entry is [string, CodexAgent] => !('preview' in entry[1])),
+    )),
+  }
+  workingSet = current
+  void current.agents.catch(() => {
+    if (workingSet === current) workingSet = undefined
+  })
+  return current
+}
+
+async function readAgents($: Engine): Promise<Agents> {
+  return (await workingSetFor($)).agents
+}
+
+/** Serialize updates to the working set and its bounded atom. The caller can still use the full merge for this operation. */
+async function updateAgents($: Engine, change: (agents: Agents) => Agents): Promise<Agents> {
+  const current = await workingSetFor($)
+  const before = current.agents
+  const written = before.then(async agents => {
+    const all = change(agents)
+    const { kept, state } = boundAgentState(all)
+    await update($, agentsAtom, () => state)
+    return { all, kept }
+  })
+  current.agents = written.then(result => result.kept, () => before)
+  return (await written).all
+}
+
 /** Writes the agent's file; the snapshot only when recovery's view of it changed (`before` absent: a new job). */
 async function afterWrite($: Engine, agents: Record<string, CodexAgent>, agent: CodexAgent, before?: CodexAgent): Promise<void> {
   await post($, '/registry/write', { agent })
@@ -191,12 +232,17 @@ async function saveSnapshot($: Engine, agents: Record<string, CodexAgent>): Prom
 /** Records a new job, its name made unique among the jobs at that moment; resolves the job as written. */
 async function putAgent($: Engine, agent: CodexAgent): Promise<CodexAgent> {
   let written = agent
-  const agents = await update($, agentsAtom, all => {
+  const agents = await updateAgents($, all => {
     written = sanitize({ ...agent, name: uniqueName(all, agent.name) })
     return { ...all, [agent.id]: written }
   })
   await afterWrite($, agents, written)
   return written
+}
+
+/** Reads a retained job or its complete record by id. */
+async function readJob($: Engine, id: string): Promise<CodexAgent | undefined> {
+  return (await readAgents($))[id] ?? ((await post($, '/registry/read', { ids: [id] })).agents as Agents)[id]
 }
 
 /** Applies `change` to the agent if it exists; resolves the agent as written. */
@@ -206,10 +252,12 @@ async function patchAgent(
   change: (agent: CodexAgent) => Partial<CodexAgent>,
 ): Promise<CodexAgent | undefined> {
   const now = await $.clock.now()
+  // A lookup can be followed by other jobs finishing before this patch runs.
+  const saved = await readJob($, id)
   let before: CodexAgent | undefined
   let written: CodexAgent | undefined
-  const agents = await update($, agentsAtom, all => {
-    const agent = all[id]
+  const agents = await updateAgents($, all => {
+    const agent = all[id] ?? saved
     before = agent
     if (!agent) return all
     const next = { ...agent, ...change(agent), updatedAt: Math.max(now, agent.updatedAt + 1) }
@@ -219,12 +267,6 @@ async function patchAgent(
   })
   if (written) await afterWrite($, agents, written, before)
   return written
-}
-
-/** Fills $.state from the store after a restart; after a reload $.state is the fresher copy. */
-async function loadFromStore($: Engine): Promise<void> {
-  const stored = ((await $.store.get(STORE_KEY)) ?? {}) as Record<string, CodexAgent>
-  await update($, agentsAtom, live => ({ ...stored, ...live }))
 }
 
 // ------------------------------------------------------------ bridge
@@ -562,7 +604,7 @@ function onThread<T>(threadId: string, work: () => Promise<T>): Promise<T> {
  */
 function releaseThread($: Engine, threadId: string): Promise<void> {
   return onThread(threadId, async () => {
-    const agent = byThread(await read($, agentsAtom), threadId)
+    const agent = byThread(await readAgents($), threadId)
     if (!loadedThreads.has(threadId) || (agent && isLive(agent))) return
     loadedThreads.delete(threadId)
     await rpc($, 'thread/unsubscribe', { threadId }).catch(error =>
@@ -705,7 +747,7 @@ async function startTurnOnQueue($: Engine, agent: CodexAgent, text: string, capa
 function retryWithContinue($: Engine, agent: CodexAgent): Promise<void> {
   return onThread(agent.threadId, async () => {
     // A stop (TaskStop, codex_stop) queued ahead of this retry cancels it.
-    const current = (await read($, agentsAtom))[agent.id]
+    const current = (await readAgents($))[agent.id]
     if (!current || current.stoppedAt || current.status !== 'starting') return
     const retries = (agent.capacityRetries ?? 0) + 1
     // A turn started since (a message's) replaces the retry: the job follows it, if its record does not yet.
@@ -783,7 +825,7 @@ const resumers = new Map<string, string>()
 function resumeTurn($: Engine, agent: CodexAgent, text: string): Promise<void> {
   const isSent = sentToCodex.delete(agent.id)
   return onThread(agent.threadId, async () => {
-    const current = (await read($, agentsAtom))[agent.id] ?? agent
+    const current = (await readAgents($))[agent.id] ?? agent
     if (isSent || text.trim() === '' || current.status === 'running') return
     await startTurnOnQueue($, current, text)
   })
@@ -808,7 +850,7 @@ async function startFirstTurn($: Engine, id: string, job: FirstTurn): Promise<vo
   job.tries += 1
   try {
     job.since = await $.clock.now()
-    const agent = (await read($, agentsAtom))[id] ?? (await putAgent($, await newAgent($, id, job.threadId, job.input)))
+    const agent = (await readAgents($))[id] ?? (await putAgent($, await newAgent($, id, job.threadId, job.input)))
     const started = job.tries > 1 ? startedTurns.get(job.threadId) : undefined
     const wasStopped = job.isStopped === true
     if (wasStopped) {
@@ -895,9 +937,10 @@ async function stopSubAgents($: Engine, agent: CodexAgent): Promise<{ stopped: n
  * when no Codex job has that id.
  */
 async function stopJob($: Engine, id: string): Promise<string | undefined> {
-  await reconcileAgents($, undefined, id)
+  const { agents } = await reconcileAgents($, undefined, id)
   const job = firstTurns.get(id)
   if (job) job.isStopped = true
+  if (!job && !agents[id]) return undefined
   const now = await $.clock.now()
   let wasStarting = false
   const agent = await patchAgent($, id, current => {
@@ -943,20 +986,24 @@ async function isCodexType($: Engine, agentId: string): Promise<boolean> {
  * lists (finished, or its wrapper ended) gets its turn before the engine resumes it.
  */
 async function recipient($: Engine, to: string): Promise<CodexAgent | undefined> {
-  const info = (await $.agent.list()).find(agent => agent.id === to || agent.name === to)
+  if (to === 'main') return undefined
+  const native = await $.agent.list()
+  const exact = native.find(agent => agent.id === to)
+  const named = native.filter(agent => agent.name === to)
   // A listed agent of another type holds the name.
-  if (info && aliasOfType(info.type) === undefined) return undefined
+  if (exact ? aliasOfType(exact.type) === undefined : named.some(agent => aliasOfType(agent.type) === undefined)) return undefined
   const sessionId = await $.session.id()
-  const match = (agents: Record<string, CodexAgent>) => (info ? agents[info.id] : undefined) ?? sessionJob(agents, sessionId, to)
-  if (!info && !match(await read($, agentsAtom))) return undefined
-  await reconcileAgents($, undefined, to)
-  return match(await read($, agentsAtom))
+  if (!exact && named.length === 0 && !sessionJob(await readAgents($), sessionId, to)) return undefined
+  const recovered = await reconcileAgents($, undefined, to).catch(() => undefined)
+  if (!recovered) return undefined
+  const { agents } = recovered
+  return exact ? agents[exact.id] : sessionJob(agents, sessionId, to) ?? named.map(info => agents[info.id]).find(Boolean)
 }
 
 const missingThread = (id: string) => `No saved Codex thread for agent ${id}. Its job record is missing; start a new codex:* agent. Do not retry codex_await.`
 
 /** Native IDs remain authoritative when Claude restores agents under a different session ID. */
-async function reconcileAgents($: Engine, address?: string, ref?: string): Promise<void> {
+async function reconcileAgents($: Engine, address?: string, ref?: string, stored: Agents = {}): Promise<{ agents: Agents; disk: Agents }> {
   const sessionId = await $.session.id()
   const native = (await $.agent.list()).filter(agent => aliasOfType(agent.type) !== undefined)
   // Without an address, post re-resolves the registry on each try: during a reload handover
@@ -966,7 +1013,7 @@ async function reconcileAgents($: Engine, address?: string, ref?: string): Promi
   const disk = (await registry('/registry/read', { sessionId, ids: native.map(agent => agent.id), ref })).agents as Record<string, CodexAgent>
   const now = await $.clock.now()
   const missing: Record<string, CodexAgent> = {}
-  const held = await read($, agentsAtom)
+  const held = { ...stored, ...(await readAgents($)) }
   for (const info of native) {
     if (held[info.id] || disk[info.id] || spawnsInFlight > 0 || firstTurns.has(info.id)) continue
     const alias = aliasOfType(info.type) as string
@@ -981,9 +1028,9 @@ async function reconcileAgents($: Engine, address?: string, ref?: string): Promi
   }
   const nativeIds = new Set(native.map(agent => agent.id))
   let changed: string[] = []
-  const agents = await update($, agentsAtom, live => {
+  const agents = await updateAgents($, live => {
     changed = Object.keys(missing)
-    const all = { ...missing, ...live }
+    const all = { ...missing, ...stored, ...live }
     for (const [id, agent] of Object.entries(disk)) {
       // The same write on disk wins too: the store snapshot's copy has its final message clipped (trim).
       if (!all[id]?.threadId || agent.updatedAt >= (all[id]?.updatedAt ?? -1)) all[id] = agent
@@ -1009,6 +1056,7 @@ async function reconcileAgents($: Engine, address?: string, ref?: string): Promi
   })
   for (const id of changed) await registry('/registry/write', { agent: agents[id] })
   if (changed.length) await saveSnapshot($, agents)
+  return { agents, disk }
 }
 
 /** Records how the turn the bridge reported ended, if the registry has not yet. */
@@ -1128,7 +1176,7 @@ async function* structuredStep($: Engine, e: { turnId: string; index: number; ag
     }
   }
   if (reason !== undefined) {
-    const agent = (await read($, agentsAtom))[id]
+    const agent = await readJob($, id)
     if (state.repairs >= 2 || !agent?.threadId || agent.stoppedAt) return yield* failure()
     state.repairs += 1
     state.callId = undefined
@@ -1142,12 +1190,6 @@ async function* structuredStep($: Engine, e: { turnId: string; index: number; ag
   }
   state.callId = toolUseId()
   return yield* toolStep(e, 'StructuredOutput', input as Record<string, unknown>, state.callId)
-}
-
-/** Whether `to` names a Codex job of this session that runs or finished recently, its wrapper ended or not: a peer's message reaches it. */
-async function isReachableJob($: Engine, to: string): Promise<boolean> {
-  const job = sessionJob(await read($, agentsAtom), await $.session.id(), to)
-  return job !== undefined && job.threadId !== '' && isRecent(job, await $.clock.now())
 }
 
 /** A bridge or record from before 1.0 holds bare texts, all for main. */
@@ -1176,7 +1218,15 @@ const agentEndedAt = new Map<string, number>()
 /** codex:* jobs and Claude subagents of this session that run or finished within RECENT_FINISHED_MS. */
 async function recentAgents($: Engine): Promise<{ name: string; type: string; status: string; description: string }[]> {
   const now = await $.clock.now()
-  const jobs = await read($, agentsAtom)
+  const sessionId = await $.session.id()
+  const cached = await readAgents($)
+  let disk: Agents = {}
+  if (isBridgeReady() &&
+      Object.values(cached).filter(agent => !isLive(agent) && agent.updatedAt >= now - RECENT_FINISHED_MS).length >= MAX_FINISHED_IN_STATE) {
+    // Some recent jobs may be beyond the state count. A bridge outage still leaves the cached roster.
+    disk = ((await post($, '/registry/read', { sessionId }).catch(() => null))?.agents ?? {}) as Agents
+  }
+  const jobs = { ...disk, ...cached }
   const listed = await $.agent.list()
   const jobStatus = (job: CodexAgent) => (isLive(job) ? 'running' : (job.lastTurnStatus ?? job.status))
   const agents = listed.flatMap(info => {
@@ -1188,7 +1238,6 @@ async function recentAgents($: Engine): Promise<{ name: string; type: string; st
     return [{ name: info.name ?? job?.name ?? info.id, type: info.type, status, description: info.description }]
   })
   // This session's jobs the engine no longer lists (their wrapper ended), while they run or finished recently.
-  const sessionId = await $.session.id()
   const listedIds = new Set(listed.map(info => info.id))
   const orphans = Object.values(jobs).filter(job => job.sessionId === sessionId && job.threadId && !listedIds.has(job.id) && isRecent(job, now))
   return [...agents, ...orphans.map(job => ({ name: job.name, type: `${AGENT_PREFIX}${aliasOf(job.model)}`, status: jobStatus(job), description: job.description }))]
@@ -1212,13 +1261,15 @@ async function pushRoster($: Engine): Promise<void> {
  */
 async function awaitJob($: Engine, agentId: string | undefined, signal: AbortSignal): Promise<string> {
   if (agentId === undefined) throw new CodexError('codex_await serves codex:* agents only')
-  if (!(await read($, agentsAtom))[agentId] && !(await isCodexType($, agentId))) throw new CodexError('codex_await serves codex:* agents only')
+  const known = (await readAgents($))[agentId] !== undefined || await isCodexType($, agentId)
   const startedAt = await $.clock.now()
   const deadline = startedAt + AWAIT_MS
   // A bridge outage is waited out, never answered: the job may run on in the daemon.
+  let haveRecord = false
   for (;;) {
     try {
-      await reconcileAgents($)
+      const { agents } = await reconcileAgents($, undefined, agentId)
+      haveRecord = agents[agentId] !== undefined
       break
     } catch (error) {
       if (signal.aborted) throw error
@@ -1227,13 +1278,15 @@ async function awaitJob($: Engine, agentId: string | undefined, signal: AbortSig
       await pause($, BRIDGE_RETRY_MS)
     }
   }
+  if (!known && !haveRecord) throw new CodexError('codex_await serves codex:* agents only')
   let settling = 0
   for (;;) {
-    let agent = (await read($, agentsAtom))[agentId]
+    let agent = (await readAgents($))[agentId] ?? (haveRecord ? await readJob($, agentId) : undefined)
+    if (agent) haveRecord = true
     // The wrapper's polls drive a due capacity retry, so a stopped job gets none and a reloaded plugin loses none.
     if (agent?.status === 'starting' && agent.capacityRetryAt && (await $.clock.now()) >= agent.capacityRetryAt) {
       await retryWithContinue($, agent)
-      agent = (await read($, agentsAtom))[agentId]
+      agent = (await readAgents($))[agentId]
     }
     // A resumed wrapper whose message ran no new turn (one it started shows as running): never the old result again.
     if (agent && isHandedBack(agent)) return noNewTurn(agent)
@@ -1311,9 +1364,16 @@ async function awaitJob($: Engine, agentId: string | undefined, signal: AbortSig
 
 // ------------------------------------------------------------ events
 
+/** A buffered end can arrive after its job was evicted, while the thread is still loaded. */
+async function jobOnThread($: Engine, threadId: string): Promise<CodexAgent | undefined> {
+  const held = byThread(await readAgents($), threadId)
+  if (held || !loadedThreads.has(threadId)) return held
+  return byThread((await post($, '/registry/read', { sessionId: await $.session.id() })).agents as Agents, threadId)
+}
+
 async function onNotification($: Engine, method: string, params: Record<string, unknown>): Promise<void> {
   if (typeof params.threadId !== 'string') return
-  const agent = byThread(await read($, agentsAtom), params.threadId)
+  const agent = await jobOnThread($, params.threadId)
   if (!agent) return
   const turn = params.turn as Record<string, unknown> | undefined
   // A sub-agent's activity note (Codex's spawn_agent) lands on this thread tagged with its last turn, also after that
@@ -1400,7 +1460,7 @@ function askPerson($: Engine, question: string, options: string[]): Promise<Verd
 }
 
 async function onRequest($: Engine, id: number | string, method: string, params: Record<string, unknown>): Promise<void> {
-  const agent = typeof params.threadId === 'string' ? byThread(await read($, agentsAtom), params.threadId) : undefined
+  const agent = typeof params.threadId === 'string' ? await jobOnThread($, params.threadId) : undefined
   const question = approvalQuestion(method, params, agent ? `Codex ${agent.name} (${agent.model})` : 'A Codex agent')
   let verdict: Verdict | null = null
   if (question !== null) {
@@ -1414,7 +1474,7 @@ async function onRequest($: Engine, id: number | string, method: string, params:
   }
   // Text typed under "Other": decline, and tell the agent what the person said.
   if (verdict?.kind === 'other' && agent) {
-    const fresh = findIn(await read($, agentsAtom), agent.id)
+    const fresh = await readJob($, agent.id)
     if (fresh) await sendMessage($, fresh, `The user declined that request and said: ${verdict.text}`)
   }
 }
@@ -1422,11 +1482,11 @@ async function onRequest($: Engine, id: number | string, method: string, params:
 /** After the bridge (re)starts: settle agents whose turn did not survive. */
 async function onReady($: Engine, address: string, reattached: boolean, active: Record<string, string>): Promise<void> {
   // A hot reload or an in-process session switch need not fire session.start.
-  await loadFromStore($)
-  await reconcileAgents($, address)
+  const stored = ((await $.store.get(STORE_KEY)) ?? {}) as Agents
+  const { agents: recovered, disk } = await reconcileAgents($, address, undefined, stored)
   const sessionId = await $.session.id()
   const now = await $.clock.now()
-  const agents = await update($, agentsAtom, all => Object.fromEntries(Object.entries(all).map(([id, agent]) => {
+  const agents = await updateAgents($, all => Object.fromEntries(Object.entries({ ...recovered, ...all }).map(([id, agent]) => {
     if (agent.sessionId !== sessionId || !isLive(agent)) return [id, agent]
     const turnId = active[agent.threadId]
     // A reattached daemon holds the thread on its connection, its turn running or its end buffered: that end releases it.
@@ -1442,7 +1502,7 @@ async function onReady($: Engine, address: string, reattached: boolean, active: 
     }]
   })))
   for (const agent of Object.values(agents)) {
-    if (agent.sessionId !== sessionId) continue
+    if (agent.sessionId !== sessionId || agent === disk[agent.id]) continue
     // The relay start pruned the disk record of a job this old that runs nothing: no copy brings it back.
     if (!isLive(agent) && now - agent.updatedAt > RECORD_MAX_AGE_MS) continue
     // A reset or refused write is repeated (it keeps the newer record) rather than failing the whole recovery.
@@ -1480,7 +1540,7 @@ async function onEvent($: Engine, event: BridgeEvent): Promise<void> {
       $.ui.log(`codex app-server exited (${event.code ?? event.signal}). ${event.stderrTail.slice(-3).join(' | ')}`)
       const sessionId = await $.session.id()
       const now = await $.clock.now()
-      for (const agent of Object.values(await read($, agentsAtom))) {
+      for (const agent of Object.values(await readAgents($))) {
         if (agent.sessionId === sessionId && isLive(agent)) {
           await patchAgent($, agent.id, () => ({ status: 'failed', currentTurnId: null, error: 'codex app-server exited', turnEndedAt: now }))
         }
@@ -1510,14 +1570,14 @@ const TOOL_NAMES: readonly ToolName[] = ['codex_list', 'codex_result', 'codex_st
 /** Serves codex_list (this session's jobs), codex_result and codex_stop (any job); a CodexError becomes the call's error text. */
 async function runTool($: Engine, name: 'codex_list' | 'codex_result' | 'codex_stop', e: unknown): Promise<string> {
   const args = e as Record<string, unknown>
-  await reconcileAgents($, undefined, textArg(args.id))
+  const { agents } = await reconcileAgents($, undefined, textArg(args.id))
   // Saved jobs stay readable on an outdated CLI; the warning says new ones will be refused.
   const outdated = codexVersionError(codexVersion)
   const warning = outdated ? `\n\nWarning: ${outdated} New codex:* agents are refused until then.` : ''
-  if (name === 'codex_list') return listText(sorted(await read($, agentsAtom)), await $.session.id(), await $.clock.now(), args.all === true) + warning
+  if (name === 'codex_list') return listText(sorted(agents), await $.session.id(), await $.clock.now(), args.all === true) + warning
   const ref = textArg(args.id)
   if (!ref) throw new CodexError('id is required')
-  const agent = findIn(await read($, agentsAtom), ref)
+  const agent = findIn(agents, ref, await $.session.id())
   // A job whose first turn is pending has no record yet.
   const stopped = name === 'codex_stop' && (agent || firstTurns.has(ref)) ? await stopJob($, agent?.id ?? ref) : undefined
   if (stopped !== undefined) return stopped
@@ -1555,7 +1615,6 @@ export const register: Register = (on, options) => {
     await $.agent.register({ name: 'sol', description: agentDescription('sol', defaults), prompt: WRAPPER_PROMPT, tools: [AWAIT_TOOL, 'SendMessage', HANDBACK_TOOL], model: WRAPPER_MODEL, background: true, omitClaudeMd: true, permissionMode: 'default' })
     await $.agent.register({ name: 'astra', description: agentDescription('astra', defaults), prompt: WRAPPER_PROMPT, tools: [AWAIT_TOOL, 'SendMessage', HANDBACK_TOOL], model: WRAPPER_MODEL, background: true, omitClaudeMd: true, permissionMode: 'default' })
     await $.agent.register({ name: 'terra', description: agentDescription('terra', defaults), prompt: WRAPPER_PROMPT, tools: [AWAIT_TOOL, 'SendMessage', HANDBACK_TOOL], model: WRAPPER_MODEL, background: true, omitClaudeMd: true, permissionMode: 'default' })
-    await loadFromStore($)
     if (!wakeSupervisor) void superviseRelays($)
     await startBridge($)
     return started
@@ -1580,8 +1639,8 @@ export const register: Register = (on, options) => {
     if (resume) {
       const id = String(resume.agentId)
       // The saved record, also when this hook does not hold it yet.
-      await reconcileAgents($, undefined, id)
-      const agent = (await read($, agentsAtom))[id]
+      const { agents } = await reconcileAgents($, undefined, id)
+      const agent = agents[id]
       if (!agent?.threadId) return { deny: `codex: no saved Codex thread for agent ${id}; start a new codex:* agent` }
       try {
         await resumeTurn($, agent, e.prompt)
@@ -1599,7 +1658,7 @@ export const register: Register = (on, options) => {
     // Reserve names until the native agent exists, including simultaneous Workflow spawns.
     let name = e.name?.trim()
     // Older saved names would otherwise be renamed by putAgent, unlike the native agent.
-    const savedNames = name ? [] : Object.values(await read($, agentsAtom)).map(agent => agent.name)
+    const savedNames = name ? [] : Object.values(await readAgents($)).map(agent => agent.name)
     const taken = new Set(['main', ...savedNames, ...(await recentAgents($)).map(agent => agent.name), ...spawningNames, ...Array.from(firstTurns.values(), job => job.input.name)])
     if (name) {
       if (taken.has(name)) return { deny: `codex: the name ${name} is taken by a running or recently finished agent; pick another` }
@@ -1709,15 +1768,17 @@ export const register: Register = (on, options) => {
   // names, or main; once the turn ended, the answer is the Codex final message, verbatim.
   on('turn.step', async function* ($, e, next) {
     if (e.agentId === undefined || foreignAgents.has(e.agentId)) return yield* next(e)
-    let agent = (await read($, agentsAtom))[e.agentId]
-    if (!agent && !(await isCodexType($, e.agentId))) {
-      foreignAgents.add(e.agentId)
-      return yield* next(e)
+    if (!(await readAgents($))[e.agentId] && !(await isCodexType($, e.agentId))) {
+      const listed = (await $.agent.list()).some(info => info.id === e.agentId)
+      if (listed || !isBridgeReady() || !(await readJob($, e.agentId))) {
+        foreignAgents.add(e.agentId)
+        return yield* next(e)
+      }
     }
     // While the bridge (re)starts the job cannot be read: codex_await waits for it, free of a hook's budget.
     if (!isBridgeReady()) return yield* toolStep(e, AWAIT_TOOL, {})
-    await reconcileAgents($)
-    agent = (await read($, agentsAtom))[e.agentId]
+    const { agents: jobs } = await reconcileAgents($, undefined, e.agentId)
+    let agent = jobs[e.agentId]
     const relay = pendingRelays.get(e.agentId)
     pendingRelays.delete(e.agentId)
     if (relay && agent) {
@@ -1732,7 +1793,7 @@ export const register: Register = (on, options) => {
           await sendMessage($, agent, `Message to ${relay.to} not delivered: ${reason}`).catch(error =>
             $.ui.log(`codex: telling ${agent?.name} its message to ${relay.to} was not delivered failed: ${errorText(error)}`),
           )
-          agent = (await read($, agentsAtom))[e.agentId]
+          agent = await readJob($, e.agentId)
         }
       }
     }
@@ -1741,11 +1802,11 @@ export const register: Register = (on, options) => {
       const { text, to = 'main' } = outboxItem(agent.outbox[0] as OutboxItem | string)
       agent = (await patchAgent($, agent.id, current => ({ outbox: current.outbox.slice(1) }))) ?? agent
       const listed = (await $.agent.list()).find(info => info.id === to || info.name === to)
-      const jobs = await read($, agentsAtom)
-      const target = (listed ? jobs[listed.id] : undefined) ?? sessionJob(jobs, await $.session.id(), to)
+      const target = sessionJob(jobs, await $.session.id(), to) ?? (listed ? jobs[listed.id] : undefined)
+      const reachable = target?.threadId && isRecent(target, await $.clock.now())
       // A job the user stopped takes main's messages only (#16).
       const refusal = to !== 'main' && target?.stoppedAt ? `${to} was stopped by the user`
-        : to === 'main' || listed || (await isReachableJob($, to)) ? null
+        : to === 'main' || listed || reachable ? null
         : 'no agent of this session has that name. list_agents shows the agents you can message.'
       if (refusal === null) {
         const id = toolUseId()
@@ -1756,7 +1817,7 @@ export const register: Register = (on, options) => {
       await sendMessage($, agent, `Message to ${to} not delivered: ${refusal}`).catch(error =>
         $.ui.log(`codex: telling ${agent?.name} its message to ${to} was not delivered failed: ${errorText(error)}`),
       )
-      agent = (await read($, agentsAtom))[e.agentId]
+      agent = await readJob($, e.agentId)
     }
     if (agent && !isLive(agent)) {
       if (agent.isTeammate) return yield* teammateStep($, e, agent)
@@ -1794,9 +1855,10 @@ export const register: Register = (on, options) => {
   }).catch(async function* ($, e, next) {
     // A step the hook had passed on (another subagent's) is answered beneath, as it was.
     if (next.called || e.agentId === undefined || foreignAgents.has(e.agentId)) return yield* next(e)
-    const isCodex = (await read($, agentsAtom))[e.agentId] !== undefined || (await isCodexType($, e.agentId).catch(() => false))
-    if (!isCodex) return yield* next(e)
-    const agent = (await read($, agentsAtom))[e.agentId]
+    const retained = (await readAgents($))[e.agentId]
+    const isCodex = retained !== undefined || (await isCodexType($, e.agentId).catch(() => false))
+    const agent = retained ?? (isBridgeReady() ? await readJob($, e.agentId).catch(() => undefined) : undefined)
+    if (!isCodex && !agent) return yield* next(e)
     if (agent && !isLive(agent)) {
       const turn = handBackKey(agent)
       const previous = failedSteps.get(e.agentId)
@@ -1833,7 +1895,8 @@ export const register: Register = (on, options) => {
     // From another agent, Codex is told whom to answer; main's messages arrive as they are.
     const native = await $.agent.list()
     const sender = native.find(info => info.id === e.agentId)
-    const senderJob = e.agentId === undefined ? undefined : (await read($, agentsAtom))[e.agentId]
+    const senderJob = e.agentId === undefined ? undefined : (await readAgents($))[e.agentId]
+      ?? (sender && aliasOfType(sender.type) === undefined ? undefined : await readJob($, e.agentId).catch(() => undefined))
     const text = e.agentId === undefined ? e.text : fromAgent(sender?.name ?? senderJob?.name ?? e.agentId, e.text)
     let sent: 'steered' | 'started'
     try {
@@ -1852,7 +1915,8 @@ export const register: Register = (on, options) => {
       return { isDelivered: false as const, reason: `Codex did not take the message: ${errorText(error)}` }
     }
     // Generated job names are plugin aliases; the native nameless agent is addressed by id.
-    const to = e.to === agent.name && !native.some(info => info.name === e.to) ? agent.id : e.to
+    const named = native.filter(info => info.name === e.to)
+    const to = e.to === agent.name && (named.length !== 1 || named[0]?.id !== agent.id) ? agent.id : e.to
     const delivered = await next({ ...e, to })
     if (delivered.isDelivered) {
       // Delivered already: a failed write must not reach the .catch below, which would deliver it again.
@@ -1884,8 +1948,8 @@ export const register: Register = (on, options) => {
     }
     if (e.agentId === undefined || e.reason !== 'aborted' || foreignAgents.has(e.agentId)) return done
     const id = e.agentId
-    const isCodex = (await read($, agentsAtom))[id] !== undefined || firstTurns.has(id) || (await isCodexType($, id).catch(() => false))
-    if (isCodex) await stopJob($, id).catch(error => $.ui.log(`codex: stopping ${id} failed: ${errorText(error)}`))
+    const isCodex = (await readAgents($))[id] !== undefined || firstTurns.has(id) || (await isCodexType($, id).catch(() => false))
+    if (isCodex || (isBridgeReady() && await readJob($, id).catch(() => undefined))) await stopJob($, id).catch(error => $.ui.log(`codex: stopping ${id} failed: ${errorText(error)}`))
     return done
   })
 
@@ -1962,7 +2026,7 @@ export const register: Register = (on, options) => {
   // tasks show; nothing is added while none runs.
   on('ui.render', { component: 'PromptHint' }, async ($, e, next) => {
     const sessionId = await $.session.id()
-    const tail = runningTail(Object.values(await read($, agentsAtom)).filter(agent => agent.sessionId === sessionId))
+    const tail = runningTail(Object.values(await readAgents($)).filter(agent => agent.sessionId === sessionId))
     if (!tail) return next(e)
     return next({ ...e, props: { ...e.props, tail: e.props.tail ? `${e.props.tail} · ${tail}` : tail } })
   })
