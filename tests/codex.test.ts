@@ -2,7 +2,7 @@ import type { On, SessionMessage, TurnStepChunk, TurnStepResult } from 'claude-c
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 
-import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, bridgeTarget, chooseNode, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, listText, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure, RECORD_MAX_AGE_MS } from '../hooks/model'
+import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, boundAgentState, bridgeTarget, chooseNode, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, listText, MAX_FINISHED_IN_STATE, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure, RECORD_MAX_AGE_MS } from '../hooks/model'
 import type { CodexAgent } from '../types'
 
 // A fake bridge: the relay's stdout is a queue the test pushes NDJSON into,
@@ -2025,6 +2025,77 @@ test('codex_list all=true shows the full session history, newest first; hidden j
   done(fake)
 })
 
+test('the atom bounds large history without losing live jobs or registry-backed results', { timeoutMs: 30_000 }, async ($, on) => {
+  const history: Record<string, CodexAgent> = {}
+  const long = `START\n${'0123456789'.repeat(1_500)}\nEND`
+  for (let i = 1; i <= 410; i += 1) {
+    const id = `j${i}`
+    history[id] = listAgent(id, {
+      name: i === 1 || i === 410 ? 'reused' : i === 3 ? 'old-peer' : id,
+      startedAt: i, updatedAt: i, turnEndedAt: LIST_NOW - 100, lastMessage: `${long} ${i}`,
+    })
+  }
+  const large = '\x00'.repeat(300_000)
+  history.j410 = { ...history.j410!, lastMessage: large }
+  const liveIds = Array.from({ length: 50 }, (_, i) => `live${i}`)
+  for (const id of liveIds) {
+    history[id] = listAgent(id, { status: 'running', currentTurnId: 'live-turn', lastMessage: large, outbox: [{ text: large }] })
+  }
+  const rawFinished = Object.values(history).filter(agent => agent.status === 'idle')
+  expect(JSON.stringify(rawFinished).length).toBeGreaterThan(4 * 1024 * 1024)
+  const { kept, state } = boundAgentState(history)
+  const stateIds = [...liveIds, ...Array.from({ length: MAX_FINISHED_IN_STATE }, (_, i) => `j${410 - i}`)]
+  expect(Object.keys(state).sort()).toEqual(stateIds.sort())
+  expect(JSON.stringify(state).length).toBeLessThan(2 * 1024 * 1024)
+  expect(kept.j410?.lastMessage).toBe(large)
+  expect(kept.live0?.outbox).toEqual([{ text: large }])
+
+  // Exercise the same registry request paths used by hooks, with enough disk history to overflow the old atom.
+  for (const id of liveIds) history[id] = { ...history[id]!, lastMessage: '', outbox: [] }
+  const fake = fakeBridge(on, {}, {}, history, LIST_NOW)
+  let atomState: unknown
+  let largestState = 0
+  on('state.set', (_$, e, next) => {
+    if (e.key === 'agents') {
+      atomState = e.value
+      largestState = Math.max(largestState, JSON.stringify(e.value).length)
+    }
+    return next(e)
+  })
+  await start($, fake, { reattached: true })
+
+  const result = async (id: string) => String((await $.tool.call({ tool: 'mcp__codex__codex_result', id } as never)).result)
+  expect(await result('j1')).toContain(`Final message:\n${long} 1`)
+  expect(await result('reused')).toContain(`Final message:\n${large}`)
+  expect(Object.keys(atomState ?? {}).sort()).toEqual(stateIds)
+  expect(JSON.stringify(atomState).length).toBeLessThan(2 * 1024 * 1024)
+  expect((await result('j410')).endsWith(large)).toBe(true)
+
+  const listed = String((await $.tool.call({ tool: 'mcp__codex__codex_list', all: true } as never)).result)
+  expect(listed.split('\n')).toHaveLength(460)
+  expect(listed).toContain('j1 reused [')
+  // Even when the wrapper is still around for an evicted job, it can hand back its whole result.
+  fake.agentList.push({ id: 'j2', type: 'codex:sol', name: 'j2' })
+  expect(await finalOf($, 'j2')).toBe(`${long} 2`)
+  expect(fake.disk.j2?.lastMessage).toBe(`${long} 2`)
+  // A Codex peer can relay to a recent pruned job by name with no native listing.
+  fake.waitQueue = [{ status: 'message', messages: [{ text: 'ping', to: 'old-peer' }] }]
+  expect((await awaitCall($, 'live0')).result).toContain('ping')
+  expect(inputOf((await step($, 'live0', 1)).chunks)).toMatchObject({ to: 'old-peer', message: 'ping' })
+  expect(await $.session.send({ to: 'old-peer', text: 'ping', origin: { kind: 'model' }, agentId: 'live0' } as never)).toEqual({ isDelivered: true })
+  expect(fake.disk.j3?.status).toBe('running')
+  // Sending by id reaches an older job even when its native wrapper is absent.
+  expect(await send($, 'j1', 'continue the pruned job')).toEqual({ isDelivered: true })
+  expect(fake.rpcs.some(rpc => rpc.method === 'thread/resume' && rpc.params.threadId === 'th-j1')).toBe(true)
+  expect(fake.disk.j1?.status).toBe('running')
+  // A reused name prefers the live job, even once the old job has been promoted after a resume.
+  expect(await result('reused')).toContain('j1 reused [')
+  await spawn($, fake, 'register after a long history')
+  expect(fake.disk.a1?.status).toBe('running')
+  expect(largestState).toBeLessThan(2 * 1024 * 1024)
+  done(fake)
+})
+
 test('running agents show beside the prompt hint, and nothing once none runs', { timeoutMs: 20_000 }, async ($, on) => {
   const fake = fakeBridge(on)
   on('ui.render', { component: 'PromptHint' }, (_$, e) => ({ type: 'Text', children: [`${e.props.hint}|${e.props.tail ?? ''}`] }))
@@ -2308,7 +2379,7 @@ test('a resume the send hook did not match starts the turn from its message, int
   done(fake)
 })
 
-test('a final message over 20,000 characters arrives whole in the hand-back and codex_result; only the store snapshot clips it', { timeoutMs: 20_000 }, async ($, on) => {
+test('a final message over 20,000 characters arrives whole in the hand-back and codex_result', { timeoutMs: 20_000 }, async ($, on) => {
   const fake = fakeBridge(on)
   await start($, fake)
   await spawn($, fake)

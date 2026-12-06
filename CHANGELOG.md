@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.18-a5.5
+
+- Bound per-session Codex job state to all live jobs and the 40 most recently updated finished jobs, with previews for large records. The registry still supplies whole results, older jobs and session listings (PLAT-359).
+
 ## 1.0.18-a5.4
 
 - Verify job scratch identity before reuse and removal, and retain scratch if a resume timed out while the app-server could still be loading it (PLAT-320).
