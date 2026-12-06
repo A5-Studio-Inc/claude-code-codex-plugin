@@ -992,8 +992,12 @@ async function recipient($: Engine, to: string): Promise<CodexAgent | undefined>
   const named = native.filter(agent => agent.name === to)
   // A listed agent of another type holds the name.
   if (exact ? aliasOfType(exact.type) === undefined : named.some(agent => aliasOfType(agent.type) === undefined)) return undefined
-  const { agents } = await reconcileAgents($, undefined, to)
-  return exact ? agents[exact.id] : sessionJob(agents, await $.session.id(), to) ?? named.map(info => agents[info.id]).find(Boolean)
+  const sessionId = await $.session.id()
+  if (!exact && named.length === 0 && !sessionJob(await readAgents($), sessionId, to)) return undefined
+  const recovered = await reconcileAgents($, undefined, to).catch(() => undefined)
+  if (!recovered) return undefined
+  const { agents } = recovered
+  return exact ? agents[exact.id] : sessionJob(agents, sessionId, to) ?? named.map(info => agents[info.id]).find(Boolean)
 }
 
 const missingThread = (id: string) => `No saved Codex thread for agent ${id}. Its job record is missing; start a new codex:* agent. Do not retry codex_await.`

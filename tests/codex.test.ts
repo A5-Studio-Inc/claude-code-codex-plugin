@@ -2078,13 +2078,15 @@ test('the atom bounds large history without losing live jobs or registry-backed 
   fake.agentList.push({ id: 'j2', type: 'codex:sol', name: 'j2' })
   expect(await finalOf($, 'j2')).toBe(`${long} 2`)
   expect(fake.disk.j2?.lastMessage).toBe(`${long} 2`)
-  // A Codex peer can relay to a recent pruned job by name with no native listing.
+  // A Codex peer can prepare a relay to a recent pruned job by name with no native listing.
   fake.waitQueue = [{ status: 'message', messages: [{ text: 'ping', to: 'old-peer' }] }]
   expect((await awaitCall($, 'live0')).result).toContain('ping')
   expect(inputOf((await step($, 'live0', 1)).chunks)).toMatchObject({ to: 'old-peer', message: 'ping' })
+  fake.agentList.push({ id: 'j3', type: 'codex:sol', name: 'old-peer' })
   expect(await $.session.send({ to: 'old-peer', text: 'ping', origin: { kind: 'model' }, agentId: 'live0' } as never)).toEqual({ isDelivered: true })
   expect(fake.disk.j3?.status).toBe('running')
-  // Sending by id reaches an older job even when its native wrapper is absent.
+  // A native listing lets SendMessage reach an evicted job by id.
+  fake.agentList.push({ id: 'j1', type: 'codex:sol', name: 'reused' })
   expect(await send($, 'j1', 'continue the pruned job')).toEqual({ isDelivered: true })
   expect(fake.rpcs.some(rpc => rpc.method === 'thread/resume' && rpc.params.threadId === 'th-j1')).toBe(true)
   expect(fake.disk.j1?.status).toBe('running')
@@ -2292,6 +2294,30 @@ test("a failed hook's refusal names its failure kind and message; a SendMessage 
   const sent = await send($, 'someone', 'hello')
   expect(sent).toMatchObject({ isDelivered: false })
   expect(String((sent as { reason?: string }).reason)).toContain('agent list unavailable')
+  done(fake)
+})
+
+test('SendMessage to an unlisted peer goes through while the Codex bridge is down', async ($, on) => {
+  const fake = fakeBridge(on)
+  fake.failStarts = 2
+  const refused = await $.agent.spawn(spawnInput('sleep 20'))
+  expect(refused.deny).toContain('the codex bridge stopped before it was ready')
+  expect(fake.spawnEnvs).toHaveLength(1)
+
+  expect(await send($, 'unlisted-peer', 'hello')).toEqual({ isDelivered: true })
+  expect(fake.delivered).toEqual([{ to: 'unlisted-peer', text: 'hello' }])
+  expect(fake.spawnEnvs).toHaveLength(1)
+  expect(fake.targets).toEqual([])
+
+  fake.failStarts = 0
+  push(fake, { type: 'ready', socket: '/tmp/cxb-test/s', reattached: false, active: {} })
+  expect((await $.tool.call({ tool: 'mcp__codex__codex_list' } as never)).deny).toBeUndefined()
+  fake.agentList.push({ id: 'codex-peer-id', type: 'codex:sol', name: 'codex-peer' })
+  fake.fetchErrors['/registry/read'] = 'registry unreadable'
+  const requests = fake.targets.length
+  expect(await send($, 'codex-peer', 'hello')).toEqual({ isDelivered: true })
+  expect(fake.delivered.at(-1)).toEqual({ to: 'codex-peer', text: 'hello' })
+  expect(fake.targets.slice(requests)).toEqual(['/tmp/cxb-test/s http://codex/registry/read'])
   done(fake)
 })
 
