@@ -37,6 +37,8 @@ import {
   type Defaults,
   effectiveDefaults,
   parseHeader,
+  parseRecord,
+  registryDirOf,
   parseProjectConfig,
   permissionsFor,
   PROJECT_CONFIG,
@@ -74,6 +76,7 @@ import {
   LineBuffer,
   MAX_FINISHED_IN_STATE,
   modelEffortError,
+  needsBridge,
   nodeOptionPreloads,
   oldBuildNotice,
   withoutPreloads,
@@ -269,6 +272,66 @@ async function patchAgent(
   return written
 }
 
+/** Registry files read at once as a session starts. */
+const RECORD_READS = 32
+
+/**
+ * This session's saved jobs, read with no process: the registry's files, as its /registry/read picks them (by
+ * session, or by a listed native agent's id), and the store snapshot, whichever copy is newer.
+ */
+async function savedJobs($: Engine): Promise<Agents> {
+  const sessionId = await $.session.id()
+  const native = new Set((await $.agent.list()).filter(agent => aliasOfType(agent.type) !== undefined).map(agent => agent.id))
+  const now = await $.clock.now()
+  const saved: Agents = {}
+  const add = (agent: CodexAgent) => {
+    if (agent.sessionId !== sessionId && !native.has(agent.id)) return
+    // The registry removes a job this old that runs nothing (pruneAgents): no copy brings it back.
+    if (!isLive(agent) && now - agent.updatedAt > RECORD_MAX_AGE_MS) return
+    if (agent.updatedAt >= (saved[agent.id]?.updatedAt ?? -1)) saved[agent.id] = agent
+  }
+  for (const agent of Object.values(((await $.store.get(STORE_KEY)) ?? {}) as Agents)) add(agent)
+  const dir = registryDirOf(await $.env.get('CLAUDE_CONFIG_DIR'), (await $.env.get('HOME')) || (await $.env.get('USERPROFILE')))
+  if (dir === undefined) throw new CodexError('no home directory names the job registry')
+  if (!(await $.fs.exists(dir))) return saved
+  const files = (await $.fs.list(dir)).filter(entry => entry.kind === 'file' && entry.name.endsWith('.json')).map(entry => entry.name)
+  for (let at = 0; at < files.length; at += RECORD_READS) {
+    await Promise.all(files.slice(at, at + RECORD_READS).map(async file => {
+      const path = `${dir}/${file}`
+      const text = await $.fs.read(path).catch(async error => {
+        // Pruned since the listing. One that is there but cannot be read may be a running job's.
+        if (await $.fs.exists(path)) throw error
+        return ''
+      })
+      const agent = parseRecord(file, text)
+      if (agent) add(agent)
+    }))
+  }
+  return saved
+}
+
+/**
+ * Whether the bridge must start with the session. Puts the saved jobs into the working set, which a bridge start
+ * did before: their names are taken and take messages, though no process runs. The registry stays authoritative:
+ * the first codex call starts the bridge, whose ready reads it again (onReady).
+ */
+async function restoreJobs($: Engine): Promise<boolean> {
+  try {
+    const saved = await savedJobs($)
+    const held = await readAgents($)
+    const isNewer = (agent: CodexAgent, than: Agents) => agent.updatedAt > (than[agent.id]?.updatedAt ?? -1)
+    if (Object.values(saved).some(agent => isNewer(agent, held))) {
+      await updateAgents($, live => ({ ...live, ...Object.fromEntries(Object.entries(saved).filter(([, agent]) => isNewer(agent, live))) }))
+    }
+    const sessionId = await $.session.id()
+    return Object.values({ ...saved, ...(await readAgents($)) }).some(agent => (agent.sessionId === sessionId || saved[agent.id] !== undefined) && needsBridge(agent))
+  } catch (error) {
+    // Unknown is not none: a running job must not be missed.
+    $.ui.log(`codex: reading the saved jobs failed, so the bridge starts now: ${errorText(error)}`, { to: 'debug' })
+    return true
+  }
+}
+
 // ------------------------------------------------------------ bridge
 
 function newSocket(): Socket {
@@ -379,6 +442,27 @@ async function startBridge($: Engine): Promise<void> {
   isBridgeRunning = true
   const current = newSocket()
   socket = current
+  let request: RelayRequest
+  try {
+    request = await relayRequest($, settings, current)
+  } catch (error) {
+    // The calling hook was cut off, or the host refused a call: the next codex call starts the bridge, not waits on this start.
+    isBridgeRunning = false
+    if (socket === current) socket = null
+    current.reject(error instanceof Error ? error : new Error(String(error)))
+    throw error
+  }
+  // Without a supervisor (session.start did not fire after a reload) the relay is this hook's child.
+  if (!wakeSupervisor) {
+    runRelay($, request)
+    return
+  }
+  relayRequests.push(request)
+  wakeSupervisor()
+}
+
+/** What one relay runs: node, the bridge, codex, and the key of this session's daemon. */
+async function relayRequest($: Engine, settings: Settings, current: Socket): Promise<RelayRequest> {
   // Kept in $.state so a reload reattaches to the same daemon; a restart starts a new one.
   const fresh = crypto.randomUUID().replaceAll('-', '').slice(0, 16)
   const key = (await update($, bridgeKeyAtom, held => held ?? fresh)) as string
@@ -388,15 +472,7 @@ async function startBridge($: Engine): Promise<void> {
   nodeBinary = node
   const codex = await resolveBinary($, settings.codexPath, 'codex')
   const argv = [node, `${$.plugin.root}/scripts/bridge.mjs`, codex, key]
-  const env = await bridgeEnv($)
-  const request = { current, argv, env }
-  // Without a supervisor (session.start did not fire after a reload) the relay is this hook's child.
-  if (!wakeSupervisor) {
-    runRelay($, request)
-    return
-  }
-  relayRequests.push(request)
-  wakeSupervisor()
+  return { current, argv, env: await bridgeEnv($) }
 }
 
 /** Spawns one relay, at once; its events reach `onEvent` in order until it exits. */
@@ -1243,11 +1319,12 @@ async function recentAgents($: Engine): Promise<{ name: string; type: string; st
   return [...agents, ...orphans.map(job => ({ name: job.name, type: `${AGENT_PREFIX}${aliasOf(job.model)}`, status: jobStatus(job), description: job.description }))]
 }
 
-/** Sends a running bridge the agents list_agents shows; a failure only leaves the previous list standing. */
+/** Sends a ready bridge the agents list_agents shows, never starting one for it; a failure only leaves the previous list standing. */
 async function pushRoster($: Engine): Promise<void> {
-  if (!isBridgeRunning) return
+  const address = socket?.address
+  if (!isBridgeRunning || address == null) return
   try {
-    await post($, '/roster', { text: rosterText(await recentAgents($)) })
+    await postAt($, address, '/roster', { text: rosterText(await recentAgents($)) })
   } catch (error) {
     $.ui.log(`codex: sending the agent list to the bridge failed: ${errorText(error)}`, { to: 'debug' })
   }
@@ -1616,7 +1693,8 @@ export const register: Register = (on, options) => {
     await $.agent.register({ name: 'astra', description: agentDescription('astra', defaults), prompt: WRAPPER_PROMPT, tools: [AWAIT_TOOL, 'SendMessage', HANDBACK_TOOL], model: WRAPPER_MODEL, background: true, omitClaudeMd: true, permissionMode: 'default' })
     await $.agent.register({ name: 'terra', description: agentDescription('terra', defaults), prompt: WRAPPER_PROMPT, tools: [AWAIT_TOOL, 'SendMessage', HANDBACK_TOOL], model: WRAPPER_MODEL, background: true, omitClaudeMd: true, permissionMode: 'default' })
     if (!wakeSupervisor) void superviseRelays($)
-    await startBridge($)
+    // The bridge (relay, daemon, codex app-server) starts on the first codex call (bridgeSocket), unless a saved job needs it now.
+    if (await restoreJobs($)) await startBridge($)
     return started
   })
 
