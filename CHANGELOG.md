@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.18-a5.6
+
+- The bridge (relay, daemon and `codex app-server`) starts on the first use of Codex instead of with every session, so a session that never uses Codex runs none of them. As a session starts the plugin reads its saved jobs itself, and starts the bridge at once only when one was running or was interrupted, or when they cannot be read. The model list, the CLI version check, the removal of old job records and dead daemon logs, and the error for a missing Codex CLI come with the first use (PLAT-1048).
+- Starting a Claude subagent no longer waits for a starting bridge, or starts one again whose daemon just went idle, to send the agent list. A codex call cut off while it started the bridge no longer blocks later ones (PLAT-1048).
+
 ## 1.0.18-a5.5
 
 - Bound per-session Codex job state to all live jobs and the 40 most recently updated finished jobs, with previews for large records. The registry still supplies whole results, older jobs and session listings (PLAT-359).

@@ -23,6 +23,8 @@ type Fake = {
   exitCode: number
   /** The host's environment, as $.env.get reads it. */
   env: Record<string, string>
+  /** Variables whose next read the host refuses with this. */
+  envErrorsOnce: Record<string, string>
   wake: () => void
   rpcs: Rpc[]
   /** Methods whose next call the fake app-server answers with this error. */
@@ -81,6 +83,10 @@ type Fake = {
   deadSockets: string[]
   /** Makes the engine's agent list fail with this. */
   listError: string | null
+  /** Makes reading the registry's directory fail with this. */
+  registryError: string | null
+  /** Makes reading each registry file fail with this. */
+  recordError: string | null
   /** Makes every store write fail with this, as a store lock another session holds does. */
   storeError: string | null
   /** Relay starts that exit at once, before any output. */
@@ -98,6 +104,8 @@ const posixPath = (path: string) => path.replace(/^[A-Za-z]:/, '').replaceAll('\
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 
+const REGISTRY = '/home/u/.claude/plugins/codex-agents'
+
 function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<string, string> = {}, disk: Record<string, CodexAgent> = {}, now = 1_000_000): Fake {
   const fake: Fake = {
     argv: [],
@@ -105,7 +113,8 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
     queue: [],
     closed: false,
     exitCode: 0,
-    env: {},
+    env: { HOME: '/home/u' },
+    envErrorsOnce: {},
     wake: () => undefined,
     rpcs: [],
     rpcErrors: {},
@@ -146,6 +155,8 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
     fetchErrors: {},
     fetchErrorsOnce: {},
     listError: null,
+    registryError: null,
+    recordError: null,
     storeError: null,
     failStarts: 0,
     processRunError: null,
@@ -191,8 +202,14 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
   on('session.id', () => ({ value: 'session-1' }))
   on('session.cwd', () => ({ value: '/work/app' }))
   on('session.root', () => ({ value: '/work' }))
-  on('fs.exists', (_$, e) => ({ value: posixPath(e.path) in fake.files }))
-  on('fs.read', (_$, e) => (posixPath(e.path) in fake.files ? { value: fake.files[posixPath(e.path)] as string } : { deny: `no file ${e.path}` }))
+  // The registry's files, which the plugin reads itself while no bridge runs.
+  const record = (path: string) => (path.startsWith(`${REGISTRY}/`) ? fake.disk[path.slice(REGISTRY.length + 1, -'.json'.length)] : undefined)
+  on('fs.exists', (_$, e) => ({ value: posixPath(e.path) in fake.files || posixPath(e.path) === REGISTRY || record(posixPath(e.path)) !== undefined }))
+  on('fs.list', (_$, e) => {
+    if (fake.registryError !== null) return { deny: fake.registryError }
+    return { value: posixPath(e.path) !== REGISTRY ? [] : Object.keys(fake.disk).map(id => ({ name: `${id}.json`, kind: 'file' as const, size: 1, mtimeMs: 1, isLink: false })) }
+  })
+  on('fs.read', (_$, e) => fake.recordError !== null && posixPath(e.path).startsWith(REGISTRY) ? { deny: fake.recordError } : record(posixPath(e.path)) ? { value: JSON.stringify(record(posixPath(e.path))) } : (posixPath(e.path) in fake.files ? { value: fake.files[posixPath(e.path)] as string } : { deny: `no file ${e.path}` }))
   on('ui.log', (_$, e) => {
     if (e.to === 'transcript') fake.shown.push(e.text)
     if (e.to !== 'debug') fake.logs.push(e.text)
@@ -212,7 +229,11 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
     return { value: undefined }
   })
 
-  on('env.get', (_$, e) => ({ value: fake.env[e.name] }))
+  on('env.get', (_$, e) => {
+    const refused = fake.envErrorsOnce[e.name]
+    delete fake.envErrorsOnce[e.name]
+    return refused !== undefined ? { deny: refused } : { value: fake.env[e.name] }
+  })
   // The plugin's budget-free pauses (node sleeping in a child) end at once here.
   on('process.run', () => (fake.processRunError !== null ? { deny: fake.processRunError } : {
     value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
@@ -344,6 +365,11 @@ async function start($: Engine, fake: Fake, ready: Record<string, unknown> = {})
   fake.wake()
 }
 
+/** The first codex call, which starts the bridge. */
+const firstUse = async ($: Engine) => {
+  expect((await $.tool.call({ tool: 'mcp__codex__codex_list' } as never)).deny).toBeUndefined()
+}
+
 let spawnCount = 0
 
 /** What the Agent tool hands `agent.spawn` for a call; each call names a new agent. */
@@ -404,6 +430,7 @@ const NODE_DEFAULT = '/opt/homebrew/bin/node'
 test('configured binaries missing from disk fall back to node and codex on PATH', async ($, on) => {
   const fake = fakeBridge(on)
   await start($, fake)
+  await firstUse($)
   expect(fake.argv[0]).toBe('node')
   expect(fake.argv[2]).toBe('codex')
   done(fake)
@@ -435,6 +462,7 @@ test('chooseNode: a configured node on disk wins, else /usr/local/bin/node, then
 test('a configured nodePath missing from disk runs the bridge on /usr/local/bin/node and logs why', { options: { nodePath: NVM_NODE } }, async ($, on) => {
   const fake = fakeBridge(on, {}, { '/usr/local/bin/node': '', [NODE_DEFAULT]: '' })
   await start($, fake)
+  await firstUse($)
   expect(fake.argv[0]).toBe('/usr/local/bin/node')
   expect(fake.debugLogs).toContain(`codex bridge: node /usr/local/bin/node: the configured nodePath ${NVM_NODE} does not exist, so /usr/local/bin/node`)
   done(fake)
@@ -443,6 +471,7 @@ test('a configured nodePath missing from disk runs the bridge on /usr/local/bin/
 test('a configured nodePath on disk runs the bridge unchanged', { options: { nodePath: NVM_NODE } }, async ($, on) => {
   const fake = fakeBridge(on, {}, { [NVM_NODE]: '', '/usr/local/bin/node': '' })
   await start($, fake)
+  await firstUse($)
   expect(fake.argv[0]).toBe(NVM_NODE)
   expect(fake.debugLogs).toContain(`codex bridge: node ${NVM_NODE}: the configured nodePath ${NVM_NODE}`)
   done(fake)
@@ -465,6 +494,7 @@ test('registers one native agent type per model alias, run on haiku with codex_a
 test('a codex:* spawn starts the Codex turn with the exact prompt, keyed by the agentId', { timeoutMs: 20_000 }, async ($, on) => {
   const fake = fakeBridge(on, {}, { [CODEX_DEFAULT]: '', [NODE_DEFAULT]: '' })
   await start($, fake)
+  await firstUse($)
   expect(fake.argv[0]).toBe(NODE_DEFAULT)
   expect(fake.argv[1]).toMatch(/scripts\/bridge\.mjs$/)
   expect(fake.argv[2]).toBe(CODEX_DEFAULT)
@@ -1560,6 +1590,7 @@ test("a relay start writes back this session's jobs, except one older than the r
     },
   }, {}, {}, now)
   await start($, fake, { reattached: true, active: {} })
+  await firstUse($)
   await until(fake, async () => fake.disk.recent !== undefined, 'the recent job written back')
   expect(fake.disk.stale).toBeUndefined()
   // Nor does a cached or snapshot copy keep it addressable.
@@ -2127,6 +2158,7 @@ test("the bridge runs without NODE_OPTIONS preloads whose file is gone, which wo
   const fake = fakeBridge(on, {}, { '/kept.cjs': '' })
   fake.env.NODE_OPTIONS = '--require=/var/folders/T/cmux-claude-node-options/restore-node-options.cjs --max-old-space-size=4096 -r /kept.cjs'
   await start($, fake)
+  await firstUse($)
   expect(fake.spawnEnvs).toEqual([{ NODE_OPTIONS: '--max-old-space-size=4096 -r /kept.cjs' }])
   done(fake)
 })
@@ -2135,6 +2167,7 @@ test('NODE_OPTIONS whose preloads are all on disk leaves the bridge the host env
   const fake = fakeBridge(on, {}, { '/kept.cjs': '' })
   fake.env.NODE_OPTIONS = '-r /kept.cjs'
   await start($, fake)
+  await firstUse($)
   expect(fake.spawnEnvs).toEqual([undefined])
   done(fake)
 })
@@ -2589,6 +2622,7 @@ test('a snapshot copy newer than the registry file never blanks the busy fields 
   const fake = fakeBridge(on, { agents: { a1: snapshot } }, {}, { a1: onDisk })
   fake.agentList.push({ id: 'a1', type: 'codex:sol', name: 'helper' })
   await start($, fake)
+  await firstUse($)
   await until(fake, async () => fake.disk.a1?.updatedAt === 2_000, 'the recovery write')
   expect(fake.disk.a1).toMatchObject({ digest: ['$ make -> exit 0'], activity: 'completed', tokens: 500, warning: 'slow', lastMessage: 'WHOLE RESULT' })
   done(fake)
@@ -2732,5 +2766,175 @@ test('codex_stop says when Codex still runs the turn or a sub-agent after its in
     "stubborn is not stopped: Codex still runs its sub-agent thread(s) th-child after 3 interrupts. It is marked stopped (other agents' messages do not start it); codex_stop again, or check codex_list.",
   )
   expect(interruptsOf(fake).slice(3)).toEqual([0, 1, 2].map(() => ({ threadId: 'th-child', turnId: 'turn-c' })))
+  done(fake)
+})
+
+// ------------------------------------------------------------ the bridge starts on first use
+
+const READY = { type: 'ready', socket: '/tmp/cxb-test/s', reattached: false, active: {} }
+
+/** A session's start alone: no relay is ready until the test pushes READY. */
+const startSession = ($: Engine) => $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+
+const call = ($: Engine, tool: string, input: Record<string, unknown> = {}) => $.tool.call({ tool: `mcp__codex__${tool}`, ...input } as never)
+
+/** A saved job of this session that ended. */
+const finishedAgent = (id: string, extra: Partial<CodexAgent> = {}) =>
+  savedAgent(id, { sessionId: 'session-1', status: 'idle', currentTurnId: null, lastTurnId: 'old-turn', lastTurnStatus: 'completed', handedBackTurnId: 'old-turn', turnEndedAt: 2, ...extra })
+
+test('a session that never uses Codex starts no bridge: not at its start, a Claude subagent, a message to one or a turn end', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { other: savedAgent('other') })
+  await startSession($)
+  expect(fake.registeredAgents).toHaveLength(4)
+  fake.agentIds = ['c1']
+  await $.agent.spawn(spawnInput('look around', { subagentType: 'general-purpose', name: 'scout' }))
+  expect(await send($, 'scout', 'hello')).toEqual({ isDelivered: true })
+  await step($, 'c1')
+  await $.turn.complete({ turnId: 't-c1', agentId: 'c1', reason: 'completed', answer: 'done' } as never)
+  await fake.clock.advance(3_600_000)
+  expect(fake.spawnEnvs).toEqual([])
+  expect(fake.targets).toEqual([])
+  // Another session's running job is neither this session's to start for nor to touch.
+  expect(fake.disk.other?.status).toBe('running')
+})
+
+test('the first codex:* spawn starts one bridge and runs its turn', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await startSession($)
+  expect(fake.spawnEnvs).toEqual([])
+  push(fake, READY)
+  await spawn($, fake, 'first job')
+  expect(fake.spawnEnvs).toHaveLength(1)
+  expect(startTexts(fake)).toEqual(['first job'])
+  await spawn($, fake, 'second job')
+  expect(fake.spawnEnvs).toHaveLength(1)
+  done(fake)
+})
+
+test('simultaneous first uses, spawns and codex_list, start one bridge', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await startSession($)
+  const uses = Promise.all([$.agent.spawn(spawnInput('one')), $.agent.spawn(spawnInput('two')), call($, 'codex_list')])
+  // Read once the relay runs: until then all three wait on the same start.
+  push(fake, READY)
+  const [one, two, listed] = await uses
+  expect([one.deny, two.deny, listed.deny]).toEqual([undefined, undefined, undefined])
+  await until(fake, async () => startTexts(fake).length === 2, 'both turns')
+  expect(startTexts(fake).sort()).toEqual(['one', 'two'])
+  expect(fake.spawnEnvs).toHaveLength(1)
+  done(fake)
+})
+
+test('a missing codex says so at the first use, not at the session start', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await startSession($)
+  push(fake, { type: 'fatal', message: 'cannot run the Codex CLI codex (spawnSync codex ENOENT). Install or update it', logTail: '' })
+  fake.closed = true
+  await fake.clock.settle()
+  expect(fake.logs).toEqual([])
+  expect((await $.agent.spawn(spawnInput('one'))).deny).toContain('codex bridge failed: cannot run the Codex CLI codex (spawnSync codex ENOENT). Install or update it')
+  expect(fake.logs.join()).toContain('cannot run the Codex CLI codex')
+})
+
+test('a reload with a running job starts the bridge with the session and follows the turn', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { a1: savedAgent('a1', { sessionId: 'session-1' }) })
+  await start($, fake, { reattached: true, active: { 'th-a1': 'old-turn' } })
+  await until(fake, async () => (await agentsOf(fake)).a1?.status === 'running', 'the job')
+  expect(fake.spawnEnvs).toHaveLength(1)
+  push(fake, note('turn/completed', { threadId: 'th-a1', turn: { id: 'old-turn', status: 'completed', items: [] } }))
+  await until(fake, async () => fake.disk.a1?.status === 'idle', 'the end')
+  done(fake)
+})
+
+test('a running job of a native agent restored under a new session id starts the bridge with the session; a job the user stopped, or one of another session, does not', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { a1: finishedAgent('a1', { status: 'interrupted', lastTurnStatus: 'interrupted', stoppedAt: 2 }) })
+  await startSession($)
+  expect(fake.spawnEnvs).toHaveLength(0)
+  fake.disk.a2 = savedAgent('a2')
+  await startSession($)
+  expect(fake.spawnEnvs).toHaveLength(0)
+  fake.agentList = [{ id: 'a2', type: 'codex:sol' }]
+  await startSession($)
+  await until(fake, async () => fake.spawnEnvs.length === 1, 'the start for the restored agent')
+  done(fake)
+})
+
+test('an interrupted saved job starts the bridge with the session', async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { a1: finishedAgent('a1', { status: 'interrupted', lastTurnStatus: 'interrupted' }) })
+  await startSession($)
+  await until(fake, async () => fake.spawnEnvs.length === 1, 'the start')
+  done(fake)
+})
+
+test('a registry that cannot be read starts the bridge with the session, as a running job may be in it', async ($, on) => {
+  const fake = fakeBridge(on)
+  fake.registryError = 'EACCES'
+  await startSession($)
+  await until(fake, async () => fake.spawnEnvs.length === 1, 'the start')
+  done(fake)
+})
+
+test('a job record that is there but cannot be read starts the bridge with the session', async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { a1: finishedAgent('a1') })
+  fake.recordError = 'EACCES'
+  await startSession($)
+  await until(fake, async () => fake.spawnEnvs.length === 1, 'the start')
+  done(fake)
+})
+
+test('a resume with a finished job starts no bridge; its name stays taken, and a SendMessage by that name starts one turn on its thread', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { a9: finishedAgent('a9', { name: 'sol-fix-it' }) })
+  await startSession($)
+  expect(fake.spawnEnvs).toEqual([])
+  push(fake, READY)
+  expect(await send($, 'sol-fix-it', 'go on')).toEqual({ isDelivered: true })
+  expect(fake.spawnEnvs).toHaveLength(1)
+  expect(fake.rpcs.map(rpc => rpc.method)).toEqual(['thread/resume', 'turn/start'])
+  expect(fake.delivered).toEqual([{ to: 'a9', text: 'go on' }])
+  await $.agent.spawn(spawnInput('x', { name: undefined, description: 'Fix it', subagentType: 'codex:sol' }))
+  expect(fake.spawned.at(-1)?.name).toBeUndefined()
+  await until(fake, async () => fake.disk.a1 !== undefined, 'the new job')
+  expect(fake.disk.a1?.name).toBe('sol-fix-it-2')
+  done(fake)
+})
+
+test('codex_result after a resume reads a finished job whole from the registry', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { a9: finishedAgent('a9', { lastMessage: 'WHOLE RESULT' }) })
+  await startSession($)
+  push(fake, READY)
+  expect(String((await call($, 'codex_result', { id: 'a9' })).result)).toContain('WHOLE RESULT')
+  expect(fake.spawnEnvs).toHaveLength(1)
+  done(fake)
+})
+
+test('after the idle exit nothing starts the bridge again until the next codex call, a Claude subagent included', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  await startSession($)
+  push(fake, READY)
+  await call($, 'codex_list')
+  // The daemon went first; its relay is still about to notice.
+  fake.deadSockets.push('/tmp/cxb-test/s')
+  fake.agentIds = ['c1', 'a1']
+  await $.agent.spawn(spawnInput('look around', { subagentType: 'general-purpose' }))
+  await stopRelay(fake)
+  await fake.clock.advance(3_600_000)
+  expect(fake.spawnEnvs).toHaveLength(1)
+  fake.deadSockets = []
+  push(fake, READY)
+  await spawn($, fake, 'again')
+  expect(fake.spawnEnvs).toHaveLength(2)
+  expect(startTexts(fake)).toEqual(['again'])
+  done(fake)
+})
+
+test('a first use cut off before its relay started leaves the next one free to start the bridge', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  fake.envErrorsOnce.NODE_OPTIONS = 'aborted'
+  await startSession($)
+  expect((await call($, 'codex_list')).deny).toContain('aborted')
+  expect(fake.spawnEnvs).toEqual([])
+  push(fake, READY)
+  expect((await call($, 'codex_list')).deny).toBeUndefined()
+  expect(fake.spawnEnvs).toHaveLength(1)
   done(fake)
 })

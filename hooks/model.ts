@@ -218,6 +218,31 @@ export const formatTokens = (tokens: number): string =>
 
 export const isLive = (agent: CodexAgent): boolean => agent.status === 'running' || agent.status === 'starting'
 
+/**
+ * Whether a saved job needs the bridge as its session starts: its turn runs or may run on in a daemon (a reload), or
+ * was lost with one. A job the user stopped, like a finished one, waits for the next codex call.
+ */
+export const needsBridge = (agent: CodexAgent): boolean => isLive(agent) || (agent.status === 'interrupted' && !agent.stoppedAt)
+
+/** The registry's directory, as scripts/registry.mjs resolves it; undefined when neither variable names it. */
+export const registryDirOf = (configDir: string | undefined, home: string | undefined): string | undefined => {
+  const config = configDir || (home ? `${home}/.claude` : undefined)
+  return config && `${config}/plugins/codex-agents`
+}
+
+/** The job a registry file holds; undefined for a damaged file or another build's record, which the registry skips too. */
+export const parseRecord = (file: string, text: string): CodexAgent | undefined => {
+  try {
+    const agent = JSON.parse(text) as Partial<CodexAgent> | null
+    const isRecord = agent !== null && file === `${agent.id}.json` &&
+      [agent.name, agent.threadId, agent.sessionId, agent.status, agent.model, agent.lastMessage].every(value => typeof value === 'string') &&
+      [agent.updatedAt, agent.startedAt, agent.turnStartedAt, agent.turnEndedAt].every(Number.isFinite) && Array.isArray(agent.digest)
+    return isRecord ? ({ ...agent, outbox: agent.outbox ?? [] } as CodexAgent) : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export const timeOf = (agent: CodexAgent, now: number): string =>
   isLive(agent) ? elapsed(agent.turnStartedAt, now) : agent.turnEndedAt ? elapsed(agent.turnStartedAt, agent.turnEndedAt) : ''
 
