@@ -14,6 +14,8 @@ export type Settings = {
   defaultEffort: string | undefined
   defaultSandbox: CodexSandbox
   defaultApprovals: CodexApprovals
+  /** GitHub owners whose repositories' merged Codex hooks run in jobs (userConfig trustedHookOwners). */
+  trustedHookOwners: string[]
 }
 
 export type BridgeEvent =
@@ -389,14 +391,14 @@ export const approvalParams = (approvals: CodexApprovals) => ({
 
 export const textInput = (text: string) => [{ type: 'text', text, text_elements: [] }]
 
-export const threadResumeParams = (agent: CodexAgent, messaging: MessagingParams | undefined) => ({
+export const threadResumeParams = (agent: CodexAgent, extras: ThreadExtras | undefined) => ({
   threadId: agent.threadId,
   model: agent.model,
   cwd: agent.cwd,
   sandbox: sandboxMode(agent.sandbox),
   ...approvalParams(agent.approvals),
   excludeTurns: true,
-  ...messaging,
+  ...extras,
 })
 
 export const turnStartParams = (agent: CodexAgent, text: string) => ({
@@ -813,6 +815,35 @@ export function rosterText(agents: readonly { name: string; type: string; status
 }
 
 export type MessagingParams = ReturnType<typeof messagingParams>
+
+// ------------------------------------------------------------ repository hooks
+
+/** One row of Codex's hooks/list, as far as the plugin reads it. */
+export type ListedHook = { key: string; source: string; sourcePath: string; currentHash: string; trustStatus: string }
+
+/** The userConfig list "A5-Studio-Inc, other" as lower-case owners. */
+export const ownerList = (text: string): string[] => text.split(',').map(one => one.trim().toLowerCase()).filter(Boolean)
+
+/** The owner of a GitHub remote URL in lower case; undefined for any other URL. */
+export const githubOwner = (url: string): string | undefined =>
+  /^(?:https:\/\/(?:[^/@\s]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([\w.-]+)\/[\w.-]+\/?$/i.exec(url.trim())?.[1]?.toLowerCase()
+
+/** The hook files whose hooks Codex would skip for want of trust, each once. */
+export const untrustedHookFiles = (hooks: readonly ListedHook[]): string[] => [
+  ...new Set(hooks.filter(one => one.source === 'project' && one.trustStatus !== 'trusted').map(one => one.sourcePath)),
+]
+
+/** The thread config that trusts exactly these files' hooks at the content Codex listed: a hook changed later is not trusted. */
+export const hookTrustConfig = (hooks: readonly ListedHook[], files: readonly string[]) => ({
+  hooks: {
+    state: Object.fromEntries(
+      hooks.filter(one => one.source === 'project' && files.includes(one.sourcePath)).map(one => [one.key, { trusted_hash: one.currentHash }]),
+    ),
+  },
+})
+
+/** What a thread starts or resumes with besides its job's settings: the messaging server and the trusted hooks. */
+export type ThreadExtras = Partial<Omit<MessagingParams, 'config'>> & { config: Partial<MessagingParams['config'] & ReturnType<typeof hookTrustConfig>> }
 
 // ------------------------------------------------------------ native agent types
 

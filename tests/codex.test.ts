@@ -2,7 +2,7 @@ import type { On, SessionMessage, TurnStepChunk, TurnStepResult } from 'claude-c
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 
-import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, boundAgentState, bridgeTarget, chooseNode, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, listText, MAX_FINISHED_IN_STATE, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure, RECORD_MAX_AGE_MS } from '../hooks/model'
+import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, boundAgentState, bridgeTarget, chooseNode, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, githubOwner, listText, MAX_FINISHED_IN_STATE, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure, RECORD_MAX_AGE_MS } from '../hooks/model'
 import type { CodexAgent } from '../types'
 
 // A fake bridge: the relay's stdout is a queue the test pushes NDJSON into,
@@ -13,6 +13,9 @@ import type { CodexAgent } from '../types'
 type Rpc = { method: string; params: Record<string, unknown> }
 
 type Fake = {
+  /** What Codex's hooks/list answers, and git's answers by its arguments after `-C <dir>` (absent: git fails). */
+  hooks: Record<string, unknown>[]
+  git: Record<string, string>
   argv: readonly string[]
   /** The environment each bridge spawn set over the host's, in order. */
   spawnEnvs: (Record<string, string> | undefined)[]
@@ -108,6 +111,8 @@ const REGISTRY = '/home/u/.claude/plugins/codex-agents'
 
 function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<string, string> = {}, disk: Record<string, CodexAgent> = {}, now = 1_000_000): Fake {
   const fake: Fake = {
+    hooks: [],
+    git: {},
     argv: [],
     spawnEnvs: [],
     queue: [],
@@ -235,7 +240,7 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
     return refused !== undefined ? { deny: refused } : { value: fake.env[e.name] }
   })
   // The plugin's budget-free pauses (node sleeping in a child) end at once here.
-  on('process.run', () => (fake.processRunError !== null ? { deny: fake.processRunError } : {
+  on('process.run', (_$, e) => e.argv[0] === 'git' ? { value: { ...(gitAnswer(fake, e.argv)), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } : (fake.processRunError !== null ? { deny: fake.processRunError } : {
     value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
   }))
   on('process.spawn', async function* (_$, e) {
@@ -269,6 +274,8 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
         }
       case 'thread/start':
         return { thread: { id: `th-${fake.rpcs.filter(one => one.method === 'thread/start').length}` }, model: rpc.params.model }
+      case 'hooks/list':
+        return { data: [{ cwd: '/work/app', hooks: fake.hooks }] }
       case 'turn/start':
         fake.turnCount += 1
         return { turn: { id: `turn-${fake.turnCount}` } }
@@ -356,6 +363,12 @@ async function until(fake: Fake, check: () => Promise<boolean>, what: string): P
 }
 
 const agentsOf = async (fake: Fake) => (fake.store.agents ?? {}) as Record<string, Record<string, unknown>>
+
+/** What the fake git prints for `git -C <dir> <args>`; an argument list it has no answer for fails. */
+function gitAnswer(fake: Fake, argv: readonly string[]) {
+  const answer = fake.git[argv.slice(2).join(' ')] // after `git -C`
+  return { exitCode: answer === undefined ? 1 : 0, stdout: answer ?? '' }
+}
 
 async function start($: Engine, fake: Fake, ready: Record<string, unknown> = {}) {
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
@@ -1312,7 +1325,7 @@ test('an approval asks the person and posts the reply; a dismissed dialog declin
 })
 
 test('permissions: auto by default, yolo forces full access and refuses a contradicting sandbox', () => {
-  const settings = { codexPath: 'c', nodePath: 'n', defaultEffort: 'high', defaultSandbox: 'workspace-write' as const, defaultApprovals: 'auto' as const }
+  const settings = { codexPath: 'c', nodePath: 'n', defaultEffort: 'high', defaultSandbox: 'workspace-write' as const, defaultApprovals: 'auto' as const, trustedHookOwners: [] }
   const defaults = effectiveDefaults(settings, {})
   expect(defaults).toEqual({ effort: 'high', sandbox: 'workspace-write', approvals: 'auto' })
   expect(permissionsFor({}, defaults)).toEqual({ sandbox: 'workspace-write', approvals: 'auto' })
@@ -1368,7 +1381,7 @@ test("Windows bridge: requests go to the daemon's loopback URL under its secret,
 })
 
 test('the agent listing: sol is the default, luna for searches and easy work, astra and terra only when asked', () => {
-  const defaults = effectiveDefaults({ codexPath: 'c', nodePath: 'n', defaultEffort: undefined, defaultSandbox: 'workspace-write', defaultApprovals: 'auto' }, {})
+  const defaults = effectiveDefaults({ codexPath: 'c', nodePath: 'n', defaultEffort: undefined, defaultSandbox: 'workspace-write', defaultApprovals: 'auto', trustedHookOwners: [] }, {})
   expect(agentDescription('sol', defaults)).toContain('Default')
   expect(agentDescription('sol', defaults)).toContain('the newest Sol model, effort high.')
   expect(agentDescription('luna', defaults)).toContain('searches')
@@ -1524,7 +1537,7 @@ test('effort: a userConfig defaultEffort replaces the per-model built-ins, below
   fake.files['/work/.claude/codex.json'] = JSON.stringify({ effort: 'low' })
   await spawn($, fake, 'y')
   expect(fake.rpcs.filter(rpc => rpc.method === 'turn/start').map(rpc => rpc.params.effort)).toEqual(['medium', 'low'])
-  const settings = { codexPath: 'c', nodePath: 'n', defaultEffort: undefined, defaultSandbox: 'workspace-write' as const, defaultApprovals: 'auto' as const }
+  const settings = { codexPath: 'c', nodePath: 'n', defaultEffort: undefined, defaultSandbox: 'workspace-write' as const, defaultApprovals: 'auto' as const, trustedHookOwners: [] }
   const builtIn = effectiveDefaults(settings, {})
   expect(['luna', 'sol', 'astra', 'terra'].map(alias => effortFor(builtIn, alias))).toEqual(['max', 'high', 'high', 'high'])
   expect(agentDescription('terra', builtIn)).toContain('the newest Terra model, effort high.')
@@ -2937,4 +2950,77 @@ test('a first use cut off before its relay started leaves the next one free to s
   expect((await call($, 'codex_list')).deny).toBeUndefined()
   expect(fake.spawnEnvs).toHaveLength(1)
   done(fake)
+})
+
+// ------------------------------------------------------------ repository hooks
+
+const HOOK_FILE = '/repos/app/app/.codex/hooks.json'
+const OWNERS = { options: { trustedHookOwners: 'Acme, other' } }
+const hook = (index: number, extra: Record<string, unknown> = {}) => ({
+  key: `${HOOK_FILE}:pre_tool_use:${index}:0`, source: 'project', sourcePath: HOOK_FILE, currentHash: `sha256:${index}`, trustStatus: 'untrusted', ...extra,
+})
+const MANAGED = { key: '/etc/codex/requirements.toml:pre_tool_use:0:0', source: 'system', sourcePath: '/etc/codex/requirements.toml', currentHash: 'sha256:m', trustStatus: 'managed' }
+/** git's answers in the main checkout of a repository whose hook file is the merged one. */
+const MERGED = {
+  '/repos/app/app config --get remote.origin.url': 'git@github.com:acme/app.git\n',
+  '/repos/app/app rev-parse --verify --quiet refs/remotes/origin/HEAD:.codex/hooks.json': 'b10b\n',
+  [`/repos/app/app hash-object --no-filters -- ${HOOK_FILE}`]: 'b10b\n',
+}
+const startedConfig = (fake: Fake) =>
+  fake.rpcs.find(rpc => rpc.method === 'thread/start')?.params.config as { mcp_servers?: unknown; hooks?: { state: Record<string, unknown> } }
+
+test('a trusted owner: a job trusts exactly the merged hooks, at the content Codex listed', OWNERS, async ($, on) => {
+  const fake = fakeBridge(on)
+  Object.assign(fake, { hooks: [MANAGED, hook(0), hook(1, { trustStatus: 'modified' })], git: MERGED })
+  await start($, fake)
+  await spawn($, fake)
+  expect(startedConfig(fake).hooks).toEqual({ state: { [`${HOOK_FILE}:pre_tool_use:0:0`]: { trusted_hash: 'sha256:0' }, [`${HOOK_FILE}:pre_tool_use:1:0`]: { trusted_hash: 'sha256:1' } } })
+  expect(startedConfig(fake).mcp_servers).toBeDefined()
+  expect(fake.rpcs.find(rpc => rpc.method === 'hooks/list')?.params).toEqual({ cwds: ['/work/app'] })
+})
+
+test('a clone without origin/HEAD is compared with origin/main', OWNERS, async ($, on) => {
+  const fake = fakeBridge(on)
+  const { '/repos/app/app rev-parse --verify --quiet refs/remotes/origin/HEAD:.codex/hooks.json': _, ...git } = MERGED
+  Object.assign(fake, { hooks: [hook(0)], git: { ...git, '/repos/app/app rev-parse --verify --quiet refs/remotes/origin/main:.codex/hooks.json': 'b10b\n' } })
+  await start($, fake)
+  await spawn($, fake)
+  expect(startedConfig(fake).hooks).toBeDefined()
+})
+
+for (const [what, change] of Object.entries({
+  'a local edit': { [`/repos/app/app hash-object --no-filters -- ${HOOK_FILE}`]: 'ed17\n' },
+  'another owner': { '/repos/app/app config --get remote.origin.url': 'https://github.com/stranger/app.git\n' },
+  'an origin outside GitHub': { '/repos/app/app config --get remote.origin.url': 'https://evil.example/github.com/acme/app.git\n' },
+}))
+  test(`${what} is not trusted: the job starts, and the user is told which hooks Codex skips`, OWNERS, async ($, on) => {
+    const fake = fakeBridge(on)
+    Object.assign(fake, { hooks: [hook(0)], git: { ...MERGED, ...change } })
+    await start($, fake)
+    await spawn($, fake)
+    expect(startedConfig(fake).hooks).toBeUndefined()
+    expect(fake.logs.join('\n')).toContain(HOOK_FILE)
+  })
+
+test('a failed check is reported and the job still starts', OWNERS, async ($, on) => {
+  const fake = fakeBridge(on)
+  fake.rpcErrors['hooks/list'] = 'unknown method'
+  await start($, fake)
+  await spawn($, fake)
+  expect(startedConfig(fake).hooks).toBeUndefined()
+  expect(fake.logs.join('\n')).toContain("could not check this repository's hooks")
+})
+
+test('without the setting nothing is checked or trusted', async ($, on) => {
+  const fake = fakeBridge(on)
+  Object.assign(fake, { hooks: [hook(0)], git: MERGED })
+  await start($, fake)
+  await spawn($, fake)
+  expect(startedConfig(fake).hooks).toBeUndefined()
+  expect(fake.rpcs.some(rpc => rpc.method === 'hooks/list')).toBe(false)
+})
+
+test('githubOwner reads only GitHub remotes', () => {
+  for (const url of ['git@github.com:Acme/app.git', 'https://github.com/acme/app', 'https://user@github.com/acme/app.git', 'ssh://git@github.com/acme/app.git']) expect(githubOwner(url)).toBe('acme')
+  for (const url of ['', 'https://github.com.evil.example/acme/app', 'https://evil.example/github.com/acme/app', 'file:///github.com/acme/app', '/srv/acme/app']) expect(githubOwner(url)).toBeUndefined()
 })

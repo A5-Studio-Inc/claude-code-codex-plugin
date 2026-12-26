@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.18-a5.7
+
+- New setting `trustedHookOwners`: a job runs the Codex hooks of a listed GitHub owner's repository when the hook file is the merged one. Before, Codex silently skipped them in every job, so a repository's guards were missing. Off by default (PLAT-1067).
+
 ## 1.0.18-a5.6
 
 - The bridge (relay, daemon and `codex app-server`) starts on the first use of Codex instead of with every session, so a session that never uses Codex runs none of them. As a session starts the plugin reads its saved jobs itself, and starts the bridge at once only when one was running or was interrupted, or when they cannot be read. The model list, the CLI version check, the removal of old job records and dead daemon logs, and the error for a missing Codex CLI come with the first use (PLAT-1048).

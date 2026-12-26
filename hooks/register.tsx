@@ -90,10 +90,16 @@ import {
   sanitize,
   snapshotChanged,
   snapshotLossy,
+  githubOwner,
+  hookTrustConfig,
   messagingParams,
+  ownerList,
+  untrustedHookFiles,
+  type ListedHook,
   type MessagingParams,
   messageSummary,
   type Settings,
+  type ThreadExtras,
   sorted,
   STILL_RUNNING,
   textInput,
@@ -597,6 +603,9 @@ async function bridgeSocket($: Engine): Promise<string> {
 /** Requests one post sends while the daemon refuses connections (it is gone and a new one starts). */
 const POST_ATTEMPTS = 5
 
+/** One local git read of a repository's hooks. */
+const GIT_TIMEOUT_MS = 5_000
+
 /** A connection the daemon refused: the request never reached it, so sending it again cannot repeat it. */
 const isUndelivered = (error: unknown) => !(error instanceof CodexError) && /ECONNREFUSED|ENOENT/.test(errorText(error))
 
@@ -661,6 +670,57 @@ async function messagingFor($: Engine, msgKey: string): Promise<MessagingParams>
   return messagingParams(nodeBinary, $.plugin.root, socketPath, msgKey)
 }
 
+/** What `git` prints in `dir`; undefined when it fails. */
+async function gitText($: Engine, dir: string, ...args: string[]): Promise<string | undefined> {
+  const done = await $.process.run(['git', '-C', dir, ...args], { timeoutMs: GIT_TIMEOUT_MS })
+  return done.exitCode === 0 ? done.stdout.trim() : undefined
+}
+
+/**
+ * Whether a repository's .codex/hooks.json may run: its origin is on GitHub under a trusted owner, and the file is
+ * the one merged on the default branch as last fetched. Anything else, such as a local edit, stays untrusted.
+ */
+async function isMergedHookFile($: Engine, file: string, owners: readonly string[]): Promise<boolean> {
+  const root = /^(.*)[\\/]\.codex[\\/]hooks\.json$/.exec(file)?.[1]
+  if (!root) return false
+  const owner = githubOwner((await gitText($, root, 'config', '--get', 'remote.origin.url')) ?? '')
+  if (!owner || !owners.includes(owner)) return false
+  const merged =
+    (await gitText($, root, 'rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD:.codex/hooks.json')) ??
+    (await gitText($, root, 'rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main:.codex/hooks.json'))
+  return !!merged && merged === (await gitText($, root, 'hash-object', '--no-filters', '--', file))
+}
+
+/**
+ * The thread config that lets a trusted repository's own hooks run in a job. Codex silently skips a hook that nobody
+ * trusted, and it keeps trust per path, so a repository's guards would be missing from every job. The job runs either
+ * way; hooks that stay skipped in a trusted owner's repository are named to the user.
+ */
+async function hookTrustFor($: Engine, cwd: string): Promise<ReturnType<typeof hookTrustConfig> | undefined> {
+  const owners = bridgeSettings?.trustedHookOwners ?? []
+  if (owners.length === 0) return undefined
+  try {
+    const listed = (await rpc($, 'hooks/list', { cwds: [cwd] })) as { data?: { hooks: ListedHook[] }[] }
+    const hooks = (listed.data ?? []).flatMap(one => one.hooks)
+    const files = untrustedHookFiles(hooks)
+    const merged: string[] = []
+    for (const file of files) if (await isMergedHookFile($, file, owners)) merged.push(file)
+    const skipped = files.filter(file => !merged.includes(file))
+    if (skipped.length > 0) $.ui.log(`codex: hooks that Codex skips in this job, because they are not the merged ones of a trusted repository: ${skipped.join(', ')}`)
+    return merged.length > 0 ? hookTrustConfig(hooks, merged) : undefined
+  } catch (error) {
+    $.ui.log(`codex: could not check this repository's hooks, so Codex may skip them in this job: ${errorText(error)}`)
+    return undefined
+  }
+}
+
+/** The config and instructions a thread starts or resumes with: the messaging server and the trusted hooks. */
+async function threadExtras($: Engine, cwd: string, msgKey: string | undefined | null): Promise<ThreadExtras | undefined> {
+  const messaging = msgKey ? await messagingFor($, msgKey) : undefined
+  const trust = await hookTrustFor($, cwd)
+  return trust ? { ...messaging, config: { ...messaging?.config, ...trust } } : messaging
+}
+
 /** Runs `work` once the thread's earlier loads, turn starts and releases have finished. */
 function onThread<T>(threadId: string, work: () => Promise<T>): Promise<T> {
   const run = (threadQueues.get(threadId) ?? Promise.resolve()).then(work)
@@ -709,7 +769,7 @@ async function listModels($: Engine): Promise<Map<string, string[]>> {
 async function ensureLoaded($: Engine, agent: CodexAgent): Promise<void> {
   if (loadedThreads.has(agent.threadId)) return
   try {
-    await rpc($, 'thread/resume', threadResumeParams(agent, agent.msgKey ? await messagingFor($, agent.msgKey) : undefined))
+    await rpc($, 'thread/resume', threadResumeParams(agent, await threadExtras($, agent.cwd, agent.msgKey)))
   } catch (error) {
     if (error instanceof CodexError && error.message.includes('active writer')) {
       throw new CodexError(
@@ -742,7 +802,7 @@ async function startThread($: Engine, input: JobInput): Promise<{ threadId: stri
     sandbox: sandboxMode(input.sandbox),
     ...approvalParams(input.approvals),
     ephemeral: false,
-    ...(await messagingFor($, input.msgKey)),
+    ...(await threadExtras($, input.cwd, input.msgKey)),
   })) as { thread: { id: string }; model: string }
   loadedThreads.add(started.thread.id)
   // Names the session in the Codex app, `codex resume` and `codex agents`; the agent runs either way.
@@ -1674,6 +1734,7 @@ export const register: Register = (on, options) => {
     defaultEffort: options.defaultEffort === PER_MODEL_EFFORT ? undefined : String(options.defaultEffort),
     defaultSandbox: String(options.defaultSandbox) as CodexSandbox,
     defaultApprovals: String(options.defaultApprovals) as CodexApprovals,
+    trustedHookOwners: ownerList(String(options.trustedHookOwners ?? '')),
   }
   bridgeSettings = settings
 
