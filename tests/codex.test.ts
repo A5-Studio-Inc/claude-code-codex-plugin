@@ -15,6 +15,7 @@ type Rpc = { method: string; params: Record<string, unknown> }
 type Fake = {
   /** What Codex's hooks/list answers, and git's answers by its arguments after `-C <dir>` (absent: git fails). */
   hooks: Record<string, unknown>[]
+  hookWarnings: string[]
   git: Record<string, string>
   argv: readonly string[]
   /** The environment each bridge spawn set over the host's, in order. */
@@ -112,6 +113,7 @@ const REGISTRY = '/home/u/.claude/plugins/codex-agents'
 function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<string, string> = {}, disk: Record<string, CodexAgent> = {}, now = 1_000_000): Fake {
   const fake: Fake = {
     hooks: [],
+    hookWarnings: [],
     git: {},
     argv: [],
     spawnEnvs: [],
@@ -275,7 +277,7 @@ function fakeBridge(on: On, stored: Record<string, unknown> = {}, files: Record<
       case 'thread/start':
         return { thread: { id: `th-${fake.rpcs.filter(one => one.method === 'thread/start').length}` }, model: rpc.params.model }
       case 'hooks/list':
-        return { data: [{ cwd: '/work/app', hooks: fake.hooks }] }
+        return { data: [{ cwd: '/work/app', hooks: fake.hooks, warnings: fake.hookWarnings, errors: [] }] }
       case 'turn/start':
         fake.turnCount += 1
         return { turn: { id: `turn-${fake.turnCount}` } }
@@ -366,7 +368,7 @@ const agentsOf = async (fake: Fake) => (fake.store.agents ?? {}) as Record<strin
 
 /** What the fake git prints for `git -C <dir> <args>`; an argument list it has no answer for fails. */
 function gitAnswer(fake: Fake, argv: readonly string[]) {
-  const answer = fake.git[argv.slice(2).join(' ')] // after `git -C`
+  const answer = fake.git[argv.slice(3).join(' ')] // after `git --no-lazy-fetch -C`
   return { exitCode: answer === undefined ? 1 : 0, stdout: answer ?? '' }
 }
 
@@ -2961,10 +2963,13 @@ const hook = (index: number, extra: Record<string, unknown> = {}) => ({
 })
 const MANAGED = { key: '/etc/codex/requirements.toml:pre_tool_use:0:0', source: 'system', sourcePath: '/etc/codex/requirements.toml', currentHash: 'sha256:m', trustStatus: 'managed' }
 /** git's answers in the main checkout of a repository whose hook file is the merged one. */
-const MERGED = {
-  '/repos/app/app config --get remote.origin.url': 'git@github.com:acme/app.git\n',
-  '/repos/app/app rev-parse --verify --quiet refs/remotes/origin/HEAD:.codex/hooks.json': 'b10b\n',
-  [`/repos/app/app hash-object --no-filters -- ${HOOK_FILE}`]: 'b10b\n',
+const TOP = '/repos/app/app rev-parse --show-toplevel'
+const URL_OF = '/repos/app/app ls-remote --get-url origin'
+const HEAD = '/repos/app/app symbolic-ref --quiet refs/remotes/origin/HEAD'
+const blobOn = (branch: string) => `/repos/app/app rev-parse --verify --quiet refs/remotes/origin/${branch}:.codex/hooks.json`
+const FILE_HASH = `/repos/app/app hash-object --no-filters -- ${HOOK_FILE}`
+const MERGED: Record<string, string> = {
+  [TOP]: '/repos/app/app\n', [URL_OF]: 'git@github.com:acme/app.git\n', [HEAD]: 'refs/remotes/origin/trunk\n', [blobOn('trunk')]: 'b10b\n', [FILE_HASH]: 'b10b\n',
 }
 const startedConfig = (fake: Fake) =>
   fake.rpcs.find(rpc => rpc.method === 'thread/start')?.params.config as { mcp_servers?: unknown; hooks?: { state: Record<string, unknown> } }
@@ -2981,17 +2986,19 @@ test('a trusted owner: a job trusts exactly the merged hooks, at the content Cod
 
 test('a clone without origin/HEAD is compared with origin/main', OWNERS, async ($, on) => {
   const fake = fakeBridge(on)
-  const { '/repos/app/app rev-parse --verify --quiet refs/remotes/origin/HEAD:.codex/hooks.json': _, ...git } = MERGED
-  Object.assign(fake, { hooks: [hook(0)], git: { ...git, '/repos/app/app rev-parse --verify --quiet refs/remotes/origin/main:.codex/hooks.json': 'b10b\n' } })
+  const { [HEAD]: _head, [blobOn('trunk')]: _blob, ...git } = MERGED
+  Object.assign(fake, { hooks: [hook(0)], git: { ...git, [blobOn('main')]: 'b10b\n' } })
   await start($, fake)
   await spawn($, fake)
   expect(startedConfig(fake).hooks).toBeDefined()
 })
 
 for (const [what, change] of Object.entries({
-  'a local edit': { [`/repos/app/app hash-object --no-filters -- ${HOOK_FILE}`]: 'ed17\n' },
-  'another owner': { '/repos/app/app config --get remote.origin.url': 'https://github.com/stranger/app.git\n' },
-  'an origin outside GitHub': { '/repos/app/app config --get remote.origin.url': 'https://evil.example/github.com/acme/app.git\n' },
+  'a local edit': { [FILE_HASH]: 'ed17\n' },
+  'another owner': { [URL_OF]: 'https://github.com/stranger/app.git\n' },
+  'an origin outside GitHub': { [URL_OF]: 'https://evil.example/github.com/acme/app.git\n' },
+  'a hook file below the top of its checkout': { [TOP]: '/repos/app\n' },
+  'a file the default branch no longer has': { [blobOn('trunk')]: '', [blobOn('main')]: 'b10b\n' },
 }))
   test(`${what} is not trusted: the job starts, and the user is told which hooks Codex skips`, OWNERS, async ($, on) => {
     const fake = fakeBridge(on)
@@ -3011,6 +3018,14 @@ test('a failed check is reported and the job still starts', OWNERS, async ($, on
   expect(fake.logs.join('\n')).toContain("could not check this repository's hooks")
 })
 
+test('hooks that Codex could not read are reported', OWNERS, async ($, on) => {
+  const fake = fakeBridge(on)
+  fake.hookWarnings.push('failed to parse hooks.json')
+  await start($, fake)
+  await spawn($, fake)
+  expect(fake.logs.join('\n')).toContain('failed to parse hooks.json')
+})
+
 test('without the setting nothing is checked or trusted', async ($, on) => {
   const fake = fakeBridge(on)
   Object.assign(fake, { hooks: [hook(0)], git: MERGED })
@@ -3022,5 +3037,5 @@ test('without the setting nothing is checked or trusted', async ($, on) => {
 
 test('githubOwner reads only GitHub remotes', () => {
   for (const url of ['git@github.com:Acme/app.git', 'https://github.com/acme/app', 'https://user@github.com/acme/app.git', 'ssh://git@github.com/acme/app.git']) expect(githubOwner(url)).toBe('acme')
-  for (const url of ['', 'https://github.com.evil.example/acme/app', 'https://evil.example/github.com/acme/app', 'file:///github.com/acme/app', '/srv/acme/app']) expect(githubOwner(url)).toBeUndefined()
+  for (const url of ['', 'https://github.com.evil.example/acme/app', 'https://evil.example/github.com/acme/app', 'file:///github.com/acme/app', 'git@github.com/acme/app', '/srv/acme/app']) expect(githubOwner(url)).toBeUndefined()
 })

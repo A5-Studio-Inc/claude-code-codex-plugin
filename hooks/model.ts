@@ -826,7 +826,14 @@ export const ownerList = (text: string): string[] => text.split(',').map(one => 
 
 /** The owner of a GitHub remote URL in lower case; undefined for any other URL. */
 export const githubOwner = (url: string): string | undefined =>
-  /^(?:https:\/\/(?:[^/@\s]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([\w.-]+)\/[\w.-]+\/?$/i.exec(url.trim())?.[1]?.toLowerCase()
+  /^(?:https:\/\/(?:[^/@\s]+@)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([\w.-]+)\/[\w.-]+\/?$/i.exec(url.trim())?.[1]?.toLowerCase()
+
+/** One directory of Codex's hooks/list answer. */
+export type HookListing = { hooks: ListedHook[]; warnings?: string[]; errors?: { message?: string }[] }
+
+/** What Codex could not read of a directory's hooks: those hooks are missing from its list, trusted or not. */
+export const hookListProblems = (listings: readonly HookListing[]): string[] =>
+  listings.flatMap(one => [...(one.errors ?? []).map(error => error.message ?? JSON.stringify(error)), ...(one.warnings ?? [])])
 
 /** The hook files whose hooks Codex would skip for want of trust, each once. */
 export const untrustedHookFiles = (hooks: readonly ListedHook[]): string[] => [

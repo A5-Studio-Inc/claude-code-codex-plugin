@@ -91,11 +91,12 @@ import {
   snapshotChanged,
   snapshotLossy,
   githubOwner,
+  hookListProblems,
   hookTrustConfig,
   messagingParams,
   ownerList,
   untrustedHookFiles,
-  type ListedHook,
+  type HookListing,
   type MessagingParams,
   messageSummary,
   type Settings,
@@ -672,22 +673,23 @@ async function messagingFor($: Engine, msgKey: string): Promise<MessagingParams>
 
 /** What `git` prints in `dir`; undefined when it fails. */
 async function gitText($: Engine, dir: string, ...args: string[]): Promise<string | undefined> {
-  const done = await $.process.run(['git', '-C', dir, ...args], { timeoutMs: GIT_TIMEOUT_MS })
+  const done = await $.process.run(['git', '--no-lazy-fetch', '-C', dir, ...args], { timeoutMs: GIT_TIMEOUT_MS })
   return done.exitCode === 0 ? done.stdout.trim() : undefined
 }
 
 /**
- * Whether a repository's .codex/hooks.json may run: its origin is on GitHub under a trusted owner, and the file is
- * the one merged on the default branch as last fetched. Anything else, such as a local edit, stays untrusted.
+ * Whether a repository's .codex/hooks.json may run: it is at the top of a checkout whose origin, as git would fetch
+ * it, is on GitHub under a trusted owner, and it is the file merged on the default branch as last fetched. This keeps
+ * out other people's repositories and local edits. It is no defence against a process that runs as the user: that one
+ * could change the scripts the hooks call, which are not compared.
  */
 async function isMergedHookFile($: Engine, file: string, owners: readonly string[]): Promise<boolean> {
   const root = /^(.*)[\\/]\.codex[\\/]hooks\.json$/.exec(file)?.[1]
-  if (!root) return false
-  const owner = githubOwner((await gitText($, root, 'config', '--get', 'remote.origin.url')) ?? '')
+  if (!root || (await gitText($, root, 'rev-parse', '--show-toplevel')) !== root) return false
+  const owner = githubOwner((await gitText($, root, 'ls-remote', '--get-url', 'origin')) ?? '')
   if (!owner || !owners.includes(owner)) return false
-  const merged =
-    (await gitText($, root, 'rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD:.codex/hooks.json')) ??
-    (await gitText($, root, 'rev-parse', '--verify', '--quiet', 'refs/remotes/origin/main:.codex/hooks.json'))
+  const branch = (await gitText($, root, 'symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD')) ?? 'refs/remotes/origin/main'
+  const merged = await gitText($, root, 'rev-parse', '--verify', '--quiet', `${branch}:.codex/hooks.json`)
   return !!merged && merged === (await gitText($, root, 'hash-object', '--no-filters', '--', file))
 }
 
@@ -700,7 +702,9 @@ async function hookTrustFor($: Engine, cwd: string): Promise<ReturnType<typeof h
   const owners = bridgeSettings?.trustedHookOwners ?? []
   if (owners.length === 0) return undefined
   try {
-    const listed = (await rpc($, 'hooks/list', { cwds: [cwd] })) as { data?: { hooks: ListedHook[] }[] }
+    const listed = (await rpc($, 'hooks/list', { cwds: [cwd] })) as { data?: HookListing[] }
+    const problems = hookListProblems(listed.data ?? [])
+    if (problems.length > 0) $.ui.log(`codex: Codex could not read all of this repository's hooks, so some may be missing in this job: ${problems.join('; ')}`)
     const hooks = (listed.data ?? []).flatMap(one => one.hooks)
     const files = untrustedHookFiles(hooks)
     const merged: string[] = []
