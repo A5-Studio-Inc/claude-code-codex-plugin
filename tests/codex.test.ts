@@ -3037,5 +3037,5 @@ test('without the setting nothing is checked or trusted', async ($, on) => {
 
 test('githubOwner reads only GitHub remotes', () => {
   for (const url of ['git@github.com:Acme/app.git', 'https://github.com/acme/app', 'https://user@github.com/acme/app.git', 'ssh://git@github.com/acme/app.git']) expect(githubOwner(url)).toBe('acme')
-  for (const url of ['', 'https://github.com.evil.example/acme/app', 'https://evil.example/github.com/acme/app', 'file:///github.com/acme/app', 'git@github.com/acme/app', '/srv/acme/app']) expect(githubOwner(url)).toBeUndefined()
+  for (const url of ['', 'https://github.com.evil.example/acme/app', 'https://evil.example/github.com/acme/app', 'file:///github.com/acme/app', 'https://evil.example?@github.com/acme/app', 'https://evil.example#@github.com/acme/app', 'https://evil.example\\@github.com/acme/app', 'git@github.com/acme/app', '/srv/acme/app']) expect(githubOwner(url)).toBeUndefined()
 })

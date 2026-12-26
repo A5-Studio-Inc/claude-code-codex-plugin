@@ -826,7 +826,7 @@ export const ownerList = (text: string): string[] => text.split(',').map(one => 
 
 /** The owner of a GitHub remote URL in lower case; undefined for any other URL. */
 export const githubOwner = (url: string): string | undefined =>
-  /^(?:https:\/\/(?:[^/@\s]+@)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([\w.-]+)\/[\w.-]+\/?$/i.exec(url.trim())?.[1]?.toLowerCase()
+  /^(?:https:\/\/(?:[\w.-]+@)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([\w.-]+)\/[\w.-]+\/?$/i.exec(url.trim())?.[1]?.toLowerCase()
 
 /** One directory of Codex's hooks/list answer. */
 export type HookListing = { hooks: ListedHook[]; warnings?: string[]; errors?: { message?: string }[] }
