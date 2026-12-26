@@ -1,6 +1,6 @@
 {
   "name": "codex",
-  "version": "1.0.18-a5.6",
+  "version": "1.0.18-a5.7",
   "author": {
     "name": "SSS135"
   },
@@ -55,6 +55,12 @@
         "ask",
         "never"
       ]
+    },
+    "trustedHookOwners": {
+      "type": "string",
+      "title": "Trusted hook owners",
+      "description": "GitHub owners, separated by commas, whose repositories' own Codex hooks (.codex/hooks.json) run in jobs, when the file is the one merged on the default branch. Empty: Codex's own trust decides, and it silently skips a hook nobody trusted. A repository cannot set this for itself.",
+      "default": ""
     }
   },
   "homepage": "https://github.com/A5-Studio-Inc/claude-code-codex-plugin",
