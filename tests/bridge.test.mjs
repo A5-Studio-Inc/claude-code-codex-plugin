@@ -569,6 +569,92 @@ test('scratch cleanup and resume refuse replaced job directories and symlink par
   }
 })
 
+test('a deleted scratch parent is made again for new and released jobs, and a job that had files there fails clearly', async () => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-lost-test-'))
+  const requests = path.join(fixture, 'requests')
+  const { address, stop } = await startDaemon({ FAKE_CODEX_LOG: requests, TMPDIR: fixture, TMP: fixture, TEMP: fixture })
+  const rpc = (method, params) => call(address, 'POST', '/rpc', { method, params })
+  const forwarded = () => fs.readFileSync(requests, 'utf8').trim().split('\n').map(JSON.parse)
+  const granted = () => forwarded().at(-1).params.config['shell_environment_policy.set.TMPDIR']
+  const start = async id => {
+    const answer = await rpc('thread/start', { sandbox: 'workspace-write', cwd: id })
+    assert.equal(answer.error, undefined)
+    return granted()
+  }
+  try {
+    const released = await start('released')
+    await rpc('thread/unsubscribe', { threadId: 'released' })
+    const owner = await start('owner')
+    fs.writeFileSync(path.join(owner, 'draft'), 'lost')
+    const parent = path.dirname(owner)
+    fs.rmSync(parent, { recursive: true })
+    const early = await rpc('turn/start', { threadId: 'owner', sandboxPolicy: { type: 'workspaceWrite' } })
+    assert.match(early.error.message, /temporary folder is gone/)
+
+    const fresh = await start('fresh')
+    assert.equal(path.dirname(fresh), parent)
+    assert.deepEqual(fs.readdirSync(fresh), [])
+    if (process.platform !== 'win32') assert.equal(fs.statSync(parent).mode & 0o777, 0o700)
+    await rpc('thread/resume', { sandbox: 'workspace-write', threadId: 'released' })
+    assert.equal(granted(), released)
+    assert.deepEqual(fs.readdirSync(released), [])
+
+    const before = forwarded().length
+    for (const [method, params] of [
+      ['thread/resume', { sandbox: 'workspace-write', threadId: 'owner' }],
+      ['turn/start', { threadId: 'owner', sandboxPolicy: { type: 'workspaceWrite' } }],
+    ]) {
+      const answer = await rpc(method, params)
+      assert.match(answer.error.message, /temporary folder is gone, with the files it kept there .*start a new job/)
+    }
+    assert.equal(forwarded().length, before)
+    assert.equal(fs.existsSync(owner), false)
+
+    // Once it is released, as after its turn, it resumes with an empty folder like any released job.
+    await rpc('thread/unsubscribe', { threadId: 'owner' })
+    await rpc('thread/resume', { sandbox: 'workspace-write', threadId: 'owner' })
+    assert.equal(granted(), owner)
+    assert.deepEqual(fs.readdirSync(owner), [])
+  } finally {
+    await stop()
+    fs.rmSync(fixture, { recursive: true, force: true })
+  }
+})
+
+test('whatever stands where the scratch parent was is refused and left alone', async () => {
+  const kinds = {
+    directory: parent => fs.mkdirSync(parent),
+    ...(process.platform === 'win32' ? {} : {
+      'link to a directory': parent => { fs.mkdirSync(`${parent}-target`); fs.symlinkSync(`${parent}-target`, parent, 'dir') },
+      'broken link': parent => fs.symlinkSync(`${parent}-nowhere`, parent),
+    }),
+  }
+  for (const [kind, put] of Object.entries(kinds)) {
+    const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-swapped-test-'))
+    const requests = path.join(fixture, 'requests')
+    const { address, stop } = await startDaemon({ FAKE_CODEX_LOG: requests, TMPDIR: fixture, TMP: fixture, TEMP: fixture })
+    const start = cwd => call(address, 'POST', '/rpc', { method: 'thread/start', params: { sandbox: 'workspace-write', cwd } })
+    const forwarded = () => fs.readFileSync(requests, 'utf8').trim().split('\n').map(JSON.parse)
+    try {
+      await start('first')
+      const parent = path.dirname(forwarded().at(-1).params.config['shell_environment_policy.set.TMPDIR'])
+      fs.renameSync(parent, `${parent}-original`)
+      put(parent)
+      const before = forwarded().length
+      const answer = await start('second')
+      assert.match(answer.error.message, /identity changed|unsafe scratch directory|ENOENT/, kind)
+      assert.equal(forwarded().length, before, kind)
+      await stop()
+      assert.ok(fs.lstatSync(parent), kind)
+      if (kind !== 'broken link') assert.deepEqual(fs.readdirSync(parent), [], kind)
+      assert.equal(fs.existsSync(`${parent}-nowhere`), false, kind)
+    } finally {
+      await stop()
+      fs.rmSync(fixture, { recursive: true, force: true })
+    }
+  }
+})
+
 test('a timed-out resume keeps the scratch from cold and previously released threads until thread end', async () => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-timeout-test-'))
   const requests = path.join(fixture, 'requests')
