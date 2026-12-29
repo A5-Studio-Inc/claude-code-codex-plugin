@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.18-a5.8
+
+- Jobs start again after something deleted the bridge's folder of job temporary files. Before, every later job failed with `ENOENT` until the bridge restarted. A job that had files there fails with a message that says so, and a folder or link that someone else put in its place is still refused (PLAT-1097).
+
 ## 1.0.18-a5.7
 
 - New setting `trustedHookOwners`: a job runs the Codex hooks of a listed GitHub owner's repository when the hook file is the merged one. Before, Codex silently skipped them in every job, so a repository's guards were missing. Off by default (PLAT-1067).

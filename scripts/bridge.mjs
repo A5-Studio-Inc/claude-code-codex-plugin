@@ -372,6 +372,16 @@ async function daemon(codexPath, dir) {
     if (!info.isDirectory() || fs.realpathSync(dir) !== dir) throw new Error(`unsafe scratch directory: ${dir}`)
     return { dev: info.dev, ino: info.ino }
   }
+  /** Whether nothing at all is at `dir`: a link, even a broken one, or any other entry is something. */
+  const isGone = dir => {
+    try {
+      fs.lstatSync(dir)
+      return false
+    } catch (error) {
+      if (error.code === 'ENOENT') return true
+      throw error
+    }
+  }
   const verifyDirectory = ({ dir, identity }) => {
     const current = directoryIdentity(dir)
     if (!identity || current.dev !== identity.dev || current.ino !== identity.ino) {
@@ -379,6 +389,7 @@ async function daemon(codexPath, dir) {
     }
   }
   const verifyScratch = scratch => {
+    if (isGone(scratch.dir)) throw new Error(`this job's temporary folder is gone, with the files it kept there (${scratch.dir}); start a new job`)
     verifyDirectory(scratchBase)
     if (path.dirname(scratch.dir) !== scratchBase.dir) throw new Error(`scratch escaped its parent: ${scratch.dir}`)
     verifyDirectory(scratch)
@@ -387,6 +398,12 @@ async function daemon(codexPath, dir) {
     if (!scratchBase) {
       const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cxb-jobs-'))
       scratchBase = { dir, identity: directoryIdentity(dir) }
+    } else if (isGone(scratchBase.dir)) {
+      // Something deleted it. The same path again, since a released thread resumes under its old name in it; the atomic
+      // mkdir refuses anything put there meanwhile. A job that still owns a folder of the lost one fails in verifyScratch.
+      fs.mkdirSync(scratchBase.dir, { mode: 0o700 })
+      scratchBase = { dir: scratchBase.dir, identity: directoryIdentity(scratchBase.dir) }
+      log(`scratch parent ${scratchBase.dir} was gone; made again`)
     }
     verifyDirectory(scratchBase)
     if (existing?.identity) {
@@ -404,8 +421,10 @@ async function daemon(codexPath, dir) {
   const removeScratch = scratch => {
     if (!scratch?.identity) return
     try {
-      verifyScratch(scratch)
-      fs.rmSync(scratch.dir, { recursive: true })
+      if (!isGone(scratch.dir)) {
+        verifyScratch(scratch)
+        fs.rmSync(scratch.dir, { recursive: true })
+      }
       scratch.identity = undefined
       ownedScratch.delete(scratch)
     } catch (error) {
