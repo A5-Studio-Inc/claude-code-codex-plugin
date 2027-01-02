@@ -714,7 +714,7 @@ export function autoReviewDigest(params: Record<string, unknown>): string {
 // ------------------------------------------------------------ project config
 
 /** `effort` undefined: the model's own built-in (effortFor). */
-export type Defaults = { effort: string | undefined; sandbox: CodexSandbox; approvals: CodexApprovals; isSandboxed?: true }
+export type Defaults = { effort: string | undefined; sandbox: CodexSandbox; approvals: CodexApprovals; isSandboxed?: true | undefined }
 
 export const PROJECT_CONFIG = '.claude/codex.json'
 
@@ -762,23 +762,39 @@ export function configDirs(cwd: string, root: string): string[] {
  */
 export const effectiveDefaults = (settings: Settings, project: Partial<Defaults>, outerSandbox?: string): Defaults => ({
   effort: project.effort ?? settings.defaultEffort,
-  ...(outerSandbox === '1'
-    ? { sandbox: 'full-access' as const, approvals: 'never' as const, isSandboxed: true as const }
-    : { sandbox: project.sandbox ?? settings.defaultSandbox, approvals: project.approvals ?? settings.defaultApprovals }),
+  sandbox: project.sandbox ?? settings.defaultSandbox,
+  approvals: project.approvals ?? settings.defaultApprovals,
+  ...(outerSandbox === '1' && { isSandboxed: true as const }),
 })
+
+/**
+ * What a job runs with in this session, worked out again at every resume and turn: a record outlives
+ * the session, and the next one may have no sandbox around it, or be the first that has one.
+ */
+export function permissionsIn(
+  job: Pick<CodexAgent, 'name' | 'sandbox' | 'approvals' | 'isOuterSandboxed'>,
+  outerSandbox: string | undefined,
+): { sandbox: CodexSandbox; approvals: CodexApprovals } {
+  if (outerSandbox !== '1') return { sandbox: job.sandbox, approvals: job.approvals }
+  const isUnlimited = job.sandbox === 'full-access' && (job.approvals === 'never' || job.approvals === 'yolo')
+  if (!job.isOuterSandboxed && !isUnlimited) {
+    throw new CodexError(`${job.name} was started with sandbox ${job.sandbox} and approvals ${job.approvals}, which cannot hold here: this session runs in a sandbox of its own, inside which Codex cannot start another. Leave it and start a new one.`)
+  }
+  return { sandbox: 'full-access', approvals: 'never' }
+}
 
 /** The effort a `codex:<alias>` spawn runs with when its prompt sets none. */
 export const effortFor = (defaults: Defaults, alias: string): string => defaults.effort ?? (MODEL_EFFORTS[alias] as string)
 
-/** The sandbox and approvals a spawn runs with; yolo forces full access. */
+/** The sandbox and approvals a spawn is saved with (permissionsIn: what it runs with); yolo forces full access. */
 export function permissionsFor(
   args: { sandbox?: string; approvals?: string },
   defaults: Defaults,
-): { sandbox: CodexSandbox; approvals: CodexApprovals } {
+): { sandbox: CodexSandbox; approvals: CodexApprovals; isOuterSandboxed?: true } {
   if (defaults.isSandboxed) {
     const refused = Object.entries({ sandbox: 'full-access', approvals: 'never' }).find(([key, only]) => (args[key as keyof typeof args] ?? only) !== only)
     if (refused) throw new CodexError(`this session runs in a sandbox of its own, inside which Codex cannot start another: leave the "${refused[0]}:" line out. The job can do what this session can; say in its task when it must change nothing.`)
-    return { sandbox: 'full-access', approvals: 'never' }
+    return { ...permissionsFor({}, { ...defaults, isSandboxed: undefined }), isOuterSandboxed: true }
   }
   let approvals = (args.approvals ?? defaults.approvals) as CodexApprovals
   if (!APPROVALS.includes(approvals)) throw new CodexError(`approvals must be one of ${APPROVALS.join(', ')}`)
@@ -971,7 +987,7 @@ export function describeAgent(agent: CodexAgent, now: number): string {
   // Finish age omits seconds once at least a minute elapsed; runtime keeps them.
   const timing = isLive(agent) ? (time ? ` ${time}` : '') : time ? `, ran ${time}, finished ${elapsed(agent.turnEndedAt, now).replace(/m \d+s$/, 'm')} ago` : ''
   const doing = isLive(agent) ? agent.activity : (agent.lastTurnStatus ?? agent.status)
-  return `${agent.id} ${agent.name} [${agent.model}/${agent.effort}, ${agent.sandbox}, approvals ${agent.approvals}] ${agent.status}${timing}, ${formatTokens(agent.tokens)}: ${clip(firstLine(doing), 100)}${agent.warning ? ` (warning: ${clip(firstLine(agent.warning), 120)})` : ''}`
+  return `${agent.id} ${agent.name} [${agent.model}/${agent.effort}, ${agent.isOuterSandboxed ? "in the session's sandbox" : `${agent.sandbox}, approvals ${agent.approvals}`}] ${agent.status}${timing}, ${formatTokens(agent.tokens)}: ${clip(firstLine(doing), 100)}${agent.warning ? ` (warning: ${clip(firstLine(agent.warning), 120)})` : ''}`
 }
 
 export const RECENT_FINISHED_MS = 30 * 60_000

@@ -4,7 +4,7 @@
 
 - Jobs run inside a sandbox that refuses Unix sockets: the bridge then serves on a loopback port with a secret in its address, as on Windows. Behind a proxy it needs `localhost` or `127.0.0.1` in `NO_PROXY`; the bridge's own programs never use the proxy for it (AGT-351).
 - The bridge's folder goes into the session's temp directory where `/tmp` is not writable (AGT-351).
-- `CODEX_OUTER_SANDBOX=1` in Claude Code's environment says that a sandbox surrounds the session, in which Codex's own cannot start: jobs then run without it, inside that one, and a prompt that asks for a Codex sandbox is refused. Off unless set (AGT-351).
+- `CODEX_OUTER_SANDBOX=1` in Claude Code's environment says that a sandbox surrounds the session, in which Codex's own cannot start: jobs then run without it, inside that one, and a prompt that asks for a Codex sandbox is refused. A job's record keeps the limits that hold without the variable, for a session that doesn't have it. Off unless set (AGT-351).
 
 ## 1.0.18-a5.8
 

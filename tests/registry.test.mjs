@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { pruneAgents, readAgents, RECORD_MAX_AGE_MS, serveRegistry, writeAgent } from '../scripts/registry.mjs'
+import { claudeAddress, pruneAgents, readAgents, RECORD_MAX_AGE_MS, serveRegistry, writeAgent } from '../scripts/registry.mjs'
 
 test('separate sessions persist independently, survive registry-server restart, and retain stale records', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-registry-test-'))
@@ -172,4 +172,12 @@ test('a relay start prunes records of jobs that run nothing and are older than 7
     if (registry) await new Promise(resolve => registry.server.close(resolve))
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("Claude Code's address of a server says localhost only where a proxy is set and NO_PROXY exempts localhost alone", () => {
+  const address = 'http://127.0.0.1:5000/s3cret'
+  const proxy = { HTTP_PROXY: 'http://127.0.0.1:3128' }
+  assert.equal(claudeAddress(address, { ...proxy, NO_PROXY: 'localhost' }), 'http://localhost:5000/s3cret')
+  assert.equal(claudeAddress(address, { http_proxy: proxy.HTTP_PROXY, no_proxy: 'localhost' }), 'http://localhost:5000/s3cret')
+  for (const env of [{}, { NO_PROXY: 'localhost' }, { ...proxy, NO_PROXY: 'localhost,127.0.0.1' }, proxy]) assert.equal(claudeAddress(address, env), address)
 })

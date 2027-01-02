@@ -2,7 +2,7 @@ import type { On, SessionMessage, TurnStepChunk, TurnStepResult } from 'claude-c
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 
-import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, boundAgentState, bridgeTarget, chooseNode, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, githubOwner, listText, MAX_FINISHED_IN_STATE, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure, RECORD_MAX_AGE_MS } from '../hooks/model'
+import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, boundAgentState, bridgeTarget, chooseNode, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, githubOwner, listText, MAX_FINISHED_IN_STATE, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, permissionsIn, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure, RECORD_MAX_AGE_MS } from '../hooks/model'
 import type { CodexAgent } from '../types'
 
 // A fake bridge: the relay's stdout is a queue the test pushes NDJSON into,
@@ -1345,8 +1345,12 @@ test('permissions: auto by default, yolo forces full access and refuses a contra
 test('inside a sandbox around the session every job runs without one of its own, and a line asking for one is refused', () => {
   const settings = { codexPath: 'c', nodePath: 'n', defaultEffort: undefined, defaultSandbox: 'workspace-write' as const, defaultApprovals: 'auto' as const, trustedHookOwners: [] }
   const defaults = effectiveDefaults(settings, { sandbox: 'read-only', approvals: 'ask' }, '1')
-  expect(permissionsFor({}, defaults)).toEqual({ sandbox: 'full-access', approvals: 'never' })
-  expect(permissionsFor({ sandbox: 'full-access', approvals: 'never' }, defaults)).toEqual({ sandbox: 'full-access', approvals: 'never' })
+  // What is saved holds without the outer sandbox; permissionsIn gives what the job runs with.
+  const saved = { sandbox: 'read-only', approvals: 'ask', isOuterSandboxed: true } as const
+  for (const args of [{}, { sandbox: 'full-access', approvals: 'never' }]) expect(permissionsFor(args, defaults)).toEqual(saved)
+  expect(permissionsIn({ name: 'job', ...saved }, '1')).toEqual({ sandbox: 'full-access', approvals: 'never' })
+  for (const value of [undefined, '', '0']) expect(permissionsIn({ name: 'job', ...saved }, value)).toEqual({ sandbox: 'read-only', approvals: 'ask' })
+  for (const approvals of ['never', 'yolo'] as const) expect(permissionsIn({ name: 'job', sandbox: 'full-access', approvals }, '1')).toEqual({ sandbox: 'full-access', approvals: 'never' })
   for (const args of [{ sandbox: 'read-only' }, { sandbox: 'workspace-write' }, { approvals: 'auto' }, { approvals: 'yolo' }]) expect(() => permissionsFor(args, defaults)).toThrow('sandbox of its own')
   expect(agentDescription('sol', defaults)).not.toContain('read-only|workspace-write')
   for (const value of [undefined, '', '0']) expect(effectiveDefaults(settings, {}, value)).toEqual({ effort: undefined, sandbox: 'workspace-write', approvals: 'auto' })
@@ -1358,6 +1362,52 @@ test('a codex:* spawn in a session that says it is sandboxed starts its thread w
   await start($, fake)
   await spawn($, fake)
   expect(fake.rpcs.find(rpc => rpc.method === 'thread/start')?.params).toMatchObject({ sandbox: 'danger-full-access', approvalPolicy: 'never' })
+  done(fake)
+})
+
+test('a job from a sandboxed session keeps the limits it has elsewhere, and the record says so', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  fake.env.CODEX_OUTER_SANDBOX = '1'
+  await start($, fake)
+  const agent = await spawn($, fake)
+  expect(fake.rpcs.find(rpc => rpc.method === 'turn/start')?.params).toMatchObject({ sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never' })
+  expect(agent).toMatchObject({ sandbox: 'workspace-write', approvals: 'auto', isOuterSandboxed: true })
+  const listed = String((await $.tool.call({ tool: 'mcp__codex__codex_list' } as never)).result)
+  expect(listed).toContain("in the session's sandbox")
+  done(fake)
+})
+
+const idleJob = (extra: Partial<CodexAgent>) => savedAgent('a1', { status: 'idle', currentTurnId: null, sessionId: 'session-1', updatedAt: 999_000, ...extra })
+
+test('such a job resumed where no sandbox surrounds the session runs in its own again', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { a1: idleJob({ sandbox: 'workspace-write', approvals: 'auto', isOuterSandboxed: true }) })
+  await start($, fake)
+  await firstUse($)
+  expect(await send($, 'a1', 'go on')).toMatchObject({ isDelivered: true })
+  expect(fake.rpcs.find(rpc => rpc.method === 'thread/resume')?.params).toMatchObject({ sandbox: 'workspace-write', approvalPolicy: 'on-request' })
+  expect(fake.rpcs.find(rpc => rpc.method === 'turn/start')?.params).toMatchObject({ sandboxPolicy: { type: 'workspaceWrite' }, approvalPolicy: 'on-request' })
+  done(fake)
+})
+
+test('such a job resumed in a sandboxed session runs without Codex\'s sandbox again', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { a1: idleJob({ sandbox: 'workspace-write', approvals: 'auto', isOuterSandboxed: true }) })
+  fake.env.CODEX_OUTER_SANDBOX = '1'
+  await start($, fake)
+  await firstUse($)
+  expect(await send($, 'a1', 'go on')).toMatchObject({ isDelivered: true })
+  expect(fake.rpcs.find(rpc => rpc.method === 'thread/resume')?.params).toMatchObject({ sandbox: 'danger-full-access', approvalPolicy: 'never' })
+  expect(fake.rpcs.find(rpc => rpc.method === 'turn/start')?.params).toMatchObject({ sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never' })
+  done(fake)
+})
+
+test('a job with a sandbox of its own is not resumed in a sandboxed session, where that limit cannot hold', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { a1: idleJob({ sandbox: 'read-only', approvals: 'auto' }) })
+  fake.env.CODEX_OUTER_SANDBOX = '1'
+  await start($, fake)
+  await firstUse($)
+  const sent = await send($, 'a1', 'go on')
+  expect(JSON.stringify(sent)).toContain('start a new one')
+  expect(fake.rpcs.filter(rpc => rpc.method === 'turn/start' || rpc.method === 'thread/resume')).toEqual([])
   done(fake)
 })
 
