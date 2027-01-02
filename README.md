@@ -220,6 +220,8 @@ node --test tests/registry.test.mjs tests/bridge.test.mjs
 claude --plugin-dir .
 ```
 
+`claude plugin test .` takes about 4 minutes, nearly all of it idle, and prints a test file's results only when the whole file is done: silence is not a hang. While the fake relay's output stream is open, each step of the test clock takes about 1 s of real time, so the longest test (the capacity retries) takes about 40 s. Give the whole run a limit of 10 minutes, and a test you run alone at least 90 s.
+
 ## What this plugin runs, reads and sends
 
 - Programs. The hooks module starts one program with `$.process.spawn`: the relay, `node scripts/bridge.mjs <codex> <key>`, because the plugin API cannot write to a child's stdin and `codex app-server` speaks JSON-RPC over stdio. The relay runs `codex --version`, then starts the detached daemon (`node scripts/bridge.mjs --launch`, which starts `--daemon`), which runs `codex app-server --listen stdio://`. Codex starts `node scripts/codex-msg` per thread as its `claude_agents` MCP server, so a job can message the session's agents. Hooks also run `node -e "setTimeout(() => {}, <ms>)"` with `$.process.run` as a pause that does not spend the hook's time budget. On Windows the bridge may run `powershell.exe` with `Get-AppxPackage OpenAI.Codex` to find the Codex app's `codex.exe`, runs it once per daemon start to list suspended bridge processes (`Get-CimInstance Win32_Process`, `Get-Process`), and stops Codex and those processes with `taskkill /T /F`. `node` and `codex` come from `nodePath` and `codexPath`, else (node: `/usr/local/bin/node`, then `/opt/homebrew/bin/node`) from PATH (see [Configuration](#configuration)).
