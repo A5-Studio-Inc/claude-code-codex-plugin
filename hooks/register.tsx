@@ -41,6 +41,7 @@ import {
   registryDirOf,
   parseProjectConfig,
   permissionsFor,
+  permissionsIn,
   PROJECT_CONFIG,
   type BridgeEvent,
   bridgeStopReason,
@@ -772,8 +773,9 @@ async function listModels($: Engine): Promise<Map<string, string[]>> {
 /** Loads the agent's thread into this app-server (after a Claude restart). */
 async function ensureLoaded($: Engine, agent: CodexAgent): Promise<void> {
   if (loadedThreads.has(agent.threadId)) return
+  const permissions = permissionsIn(agent, await $.env.get('CODEX_OUTER_SANDBOX'))
   try {
-    await rpc($, 'thread/resume', threadResumeParams(agent, await threadExtras($, agent.cwd, agent.msgKey)))
+    await rpc($, 'thread/resume', threadResumeParams({ ...agent, ...permissions }, await threadExtras($, agent.cwd, agent.msgKey)))
   } catch (error) {
     if (error instanceof CodexError && error.message.includes('active writer')) {
       throw new CodexError(
@@ -792,6 +794,7 @@ type JobInput = {
   effort: string
   sandbox: CodexSandbox
   approvals: CodexApprovals
+  isOuterSandboxed?: true
   cwd: string
   msgKey: string
   /** The Agent call made an in-process teammate (agent teams): its result goes to main as its message. */
@@ -800,11 +803,12 @@ type JobInput = {
 
 /** Starts and names the Codex thread; the turn starts once the subagent's id is known. */
 async function startThread($: Engine, input: JobInput): Promise<{ threadId: string; model: string }> {
+  const permissions = permissionsIn(input, await $.env.get('CODEX_OUTER_SANDBOX'))
   const started = (await rpc($, 'thread/start', {
     model: input.model,
     cwd: input.cwd,
-    sandbox: sandboxMode(input.sandbox),
-    ...approvalParams(input.approvals),
+    sandbox: sandboxMode(permissions.sandbox),
+    ...approvalParams(permissions.approvals),
     ephemeral: false,
     ...(await threadExtras($, input.cwd, input.msgKey)),
   })) as { thread: { id: string }; model: string }
@@ -827,6 +831,7 @@ async function newAgent($: Engine, id: string, threadId: string, input: JobInput
     effort: input.effort,
     sandbox: input.sandbox,
     approvals: input.approvals,
+    ...(input.isOuterSandboxed && { isOuterSandboxed: true }),
     cwd: input.cwd,
     status: 'starting',
     currentTurnId: null,
@@ -855,12 +860,13 @@ function startTurn($: Engine, agent: CodexAgent, text: string): Promise<CodexAge
 
 /** startTurn's work, for a caller already running on the thread's queue; `capacityRetries` is set only by a capacity retry. */
 async function startTurnOnQueue($: Engine, agent: CodexAgent, text: string, capacityRetries = 0): Promise<CodexAgent> {
+  const permissions = permissionsIn(agent, await $.env.get('CODEX_OUTER_SANDBOX'))
   await ensureLoaded($, agent)
   const now = await $.clock.now()
   let started: { turn: { id: string } }
   turnStarts.add(agent.threadId)
   try {
-    started = (await rpc($, 'turn/start', turnStartParams(agent, text))) as { turn: { id: string } }
+    started = (await rpc($, 'turn/start', turnStartParams({ ...agent, ...permissions }, text))) as { turn: { id: string } }
     startedTurns.set(agent.threadId, started.turn.id)
   } finally {
     turnStarts.delete(agent.threadId)
@@ -1751,7 +1757,7 @@ export const register: Register = (on, options) => {
       $.ui.log(`codex: ${errorText(error)}`)
     }
     for (const tool of TOOL_SPECS) await $.tool.register(tool)
-    const defaults = effectiveDefaults(settings, project)
+    const defaults = effectiveDefaults(settings, project, await $.env.get('CODEX_OUTER_SANDBOX'))
     // One call written out per MODEL_ALIASES entry, in its order, with a fixed permissionMode: the plugin directory accepts no other form.
     await $.agent.register({ name: 'luna', description: agentDescription('luna', defaults), prompt: WRAPPER_PROMPT, tools: [AWAIT_TOOL, 'SendMessage', HANDBACK_TOOL], model: WRAPPER_MODEL, background: true, omitClaudeMd: true, permissionMode: 'default' })
     await $.agent.register({ name: 'sol', description: agentDescription('sol', defaults), prompt: WRAPPER_PROMPT, tools: [AWAIT_TOOL, 'SendMessage', HANDBACK_TOOL], model: WRAPPER_MODEL, background: true, omitClaudeMd: true, permissionMode: 'default' })
@@ -1821,7 +1827,7 @@ export const register: Register = (on, options) => {
         const header = parseHeader(e.prompt)
         body = header.body
         if (body.trim() === '') return { deny: 'codex: the prompt is empty once its header lines are taken off' }
-        const defaults = effectiveDefaults(settings, await projectConfig($))
+        const defaults = effectiveDefaults(settings, await projectConfig($), await $.env.get('CODEX_OUTER_SANDBOX'))
         // A bridge that is down starts here again, or the refusal says why it did not; its relay has read `codex --version`.
         await bridgeSocket($)
         const outdated = codexVersionError(codexVersion)
@@ -1829,7 +1835,7 @@ export const register: Register = (on, options) => {
         const listed = await listModels($)
         const model = modelFor(listed, alias)
         const effort = header.effort ?? effortFor(defaults, alias)
-        const { sandbox, approvals } = permissionsFor(header, defaults)
+        const permissions = permissionsFor(header, defaults)
         const error = modelEffortError(listed, model, effort)
         if (error) return { deny: `codex: ${error}` }
         input = {
@@ -1839,8 +1845,7 @@ export const register: Register = (on, options) => {
           name,
           model,
           effort,
-          sandbox,
-          approvals,
+          ...permissions,
           cwd: e.cwd ?? (await $.session.cwd()),
           msgKey: crypto.randomUUID().replaceAll('-', ''),
           ...((e as { isTeammate?: boolean }).isTeammate === true && { isTeammate: true as const }),

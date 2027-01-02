@@ -8,6 +8,20 @@ import http from 'node:http'
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
 import { fileURLToPath } from 'node:url'
 
+/** Reaches this machine's own servers: unlike Node's default agent it never goes through HTTP_PROXY. */
+export const DIRECT = new http.Agent()
+
+/**
+ * A loopback address as Claude Code must call it. Its fetch follows HTTP_PROXY, so where NO_PROXY
+ * exempts `localhost` alone, the address has to say `localhost`. Without a proxy it stays as it is:
+ * the servers listen on 127.0.0.1, and another user could hold the same port on ::1.
+ */
+export const claudeAddress = (address, env = process.env) => {
+  const exempt = (env.no_proxy ?? env.NO_PROXY ?? '').split(',').map(entry => entry.trim())
+  const isProxied = [env.http_proxy, env.HTTP_PROXY].some(Boolean)
+  return isProxied && exempt.includes('localhost') && !exempt.includes('127.0.0.1') ? address.replace(/^http:\/\/127\.0\.0\.1:/, 'http://localhost:') : address
+}
+
 export const registryDir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'plugins', 'codex-agents')
 
 const validId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(id)

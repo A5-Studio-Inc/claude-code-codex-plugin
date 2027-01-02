@@ -28,7 +28,8 @@
 //   daemon: node bridge.mjs --daemon <codexPath> <dir>
 //           Owns one `codex app-server --listen stdio://` and serves HTTP on
 //           the Unix socket <dir>/s. On Windows, where Node cannot listen on a
-//           Unix socket and the plugin's fetch refuses a named pipe, it serves
+//           Unix socket and the plugin's fetch refuses a named pipe, and where a
+//           sandbox around Claude Code refuses Unix sockets, it serves
 //           on a loopback port instead and writes its address to <dir>/s:
 //           http://127.0.0.1:<port>/<secret>, every path under the secret.
 //           That address stands wherever a socket path goes below.
@@ -70,7 +71,7 @@ import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { serveRegistry } from './registry.mjs'
+import { claudeAddress, DIRECT, serveRegistry } from './registry.mjs'
 
 /** How long a daemon with no relay and no live Claude Code process waits for a relay before it exits. */
 const GRACE_MS = Number(process.env.CODEX_BRIDGE_GRACE_MS) || 20_000
@@ -115,10 +116,17 @@ const BUILD = createHash('sha256').update(SELF).update(fs.readFileSync(SELF)).di
 const isLegacyDir = name => /^[A-Za-z0-9]+$/.test(name)
 const IS_WINDOWS = process.platform === 'win32'
 
-/** Where the daemon in `dir` listens: its Unix socket, or on Windows the loopback address it wrote to <dir>/s (null before it did). */
+/** What listening on a Unix socket fails with where a sandbox refuses the whole address family, or where the temp directory's path is too long for one. */
+const NO_UNIX_SOCKETS = ['EPERM', 'EAFNOSUPPORT', 'ENAMETOOLONG', 'EINVAL']
+
+/** Where the daemon in `dir` listens: its Unix socket, or the loopback address it wrote to <dir>/s (on Windows null before it did). */
 const addressOf = dir => {
   const file = path.join(dir, 's')
-  if (!IS_WINDOWS) return file
+  try {
+    if (!IS_WINDOWS && !fs.statSync(file).isFile()) return file
+  } catch {
+    return file
+  }
   try {
     return fs.readFileSync(file, 'utf8') || null
   } catch {
@@ -327,7 +335,7 @@ const sendJson = (res, status, value) => {
 
 async function daemon(codexPath, dir) {
   const socketPath = path.join(dir, 's')
-  const secret = IS_WINDOWS ? randomBytes(16).toString('hex') : null
+  let secret = null
   // stderr is the log beside the directory (launch opens it).
   const log = text => process.stderr.write(stamp(`daemon ${process.pid}: ${text}`))
   const [file, leading] = codexCommand(codexPath)
@@ -843,19 +851,32 @@ async function daemon(codexPath, dir) {
   })
   server.requestTimeout = 0
   server.headersTimeout = 0
-  if (secret) {
-    server.listen(0, '127.0.0.1', () => {
-      fs.writeFileSync(socketPath, `http://127.0.0.1:${server.address().port}/${secret}`)
-      armGrace('no relay attached yet')
-    })
-  } else {
+  const listenOnLoopback = () => {
+    secret = randomBytes(16).toString('hex')
+    server.listen(0, '127.0.0.1')
+  }
+  // One listener for both: Node keeps a listen callback registered when that listen fails.
+  server.once('listening', () => {
+    server.off('error', onUnixRefused)
+    if (secret) {
+      // Renamed into place, so that no reader sees half an address.
+      fs.writeFileSync(`${socketPath}.new`, `http://127.0.0.1:${server.address().port}/${secret}`, { mode: 0o600 })
+      fs.renameSync(`${socketPath}.new`, socketPath)
+    } else fs.chmodSync(socketPath, 0o600)
+    armGrace('no relay attached yet')
+  })
+  const onUnixRefused = error => {
+    if (!NO_UNIX_SOCKETS.includes(error.code)) throw error
+    log(`Unix sockets are refused here (${error.code}); serving on a loopback port`)
+    listenOnLoopback()
+  }
+  if (IS_WINDOWS) listenOnLoopback()
+  else {
     try {
       fs.unlinkSync(socketPath)
     } catch {}
-    server.listen(socketPath, () => {
-      fs.chmodSync(socketPath, 0o600)
-      armGrace('no relay attached yet')
-    })
+    server.once('error', onUnixRefused)
+    server.listen(socketPath)
   }
 
   // Legacy daemon directory -> since when its daemon has been seen running no turn.
@@ -904,7 +925,7 @@ const codexVersion = codexPath => {
 const request = (socketPath, method, urlPath, timeoutMs) =>
   new Promise((resolve, reject) => {
     const [url, via] = /^https?:/.test(socketPath) ? [`${socketPath}${urlPath}`, {}] : [`http://bridge${urlPath}`, { socketPath }]
-    const req = http.request(url, { ...via, method, timeout: timeoutMs }, resolve)
+    const req = http.request(url, { ...via, agent: DIRECT, method, timeout: timeoutMs }, resolve)
     req.on('timeout', () => req.destroy(new Error('timeout')))
     req.on('error', reject)
     req.end()
@@ -993,8 +1014,17 @@ const privateBase = () => {
     fs.mkdirSync(base, { recursive: true })
     return base
   }
-  const base = `/tmp/cxb-${process.getuid()}`
-  fs.mkdirSync(base, { recursive: true, mode: 0o700 })
+  // /tmp keeps a Unix socket's path short; a sandbox may leave only the session's own temp directory writable.
+  const name = `cxb-${process.getuid()}`
+  let base = path.join('/tmp', name)
+  try {
+    fs.mkdirSync(base, { recursive: true, mode: 0o700 })
+    fs.accessSync(base, fs.constants.W_OK)
+  } catch (error) {
+    if (!['EROFS', 'EACCES', 'EPERM', 'ENOENT'].includes(error.code)) throw error
+    base = path.join(os.tmpdir(), name)
+    fs.mkdirSync(base, { recursive: true, mode: 0o700 })
+  }
   const stat = fs.lstatSync(base)
   if (!stat.isDirectory() || stat.uid !== process.getuid()) throw new Error(`${base} is not a directory this user owns`)
   if ((stat.mode & 0o077) !== 0) fs.chmodSync(base, 0o700)
@@ -1036,7 +1066,8 @@ async function relay(codexPath, sessionKey) {
   }
   const registry = await serveRegistry()
 
-  const key = sessionKey.replace(/[^A-Za-z0-9]/g, '').slice(0, 16) || 'default'
+  // A session in an outer sandbox never shares a daemon with one outside it: that daemon's jobs would run outside the sandbox.
+  const key = (sessionKey.replace(/[^A-Za-z0-9]/g, '').slice(0, 16) || 'default') + (process.env.CODEX_OUTER_SANDBOX === '1' ? 's' : '')
   const base = privateBase()
   const dir = path.join(base, `${key}-${BUILD}`)
 
@@ -1091,7 +1122,7 @@ async function relay(codexPath, sessionKey) {
       first = false
       const hello = JSON.parse(line)
       // oldBuild: this relay drives another build's daemon, so the plugin's update applies once its turns end.
-      out({ type: 'ready', socket: socketPath, registry: registry.address, reattached: hello.reattached, active: hello.active, codexVersion: version, ...(target !== dir && { oldBuild: { build: other.health.build ?? null, turns: Object.keys(hello.active ?? {}).length } }) })
+      out({ type: 'ready', socket: claudeAddress(socketPath), registry: claudeAddress(registry.address), reattached: hello.reattached, active: hello.active, codexVersion: version, ...(target !== dir && { oldBuild: { build: other.health.build ?? null, turns: Object.keys(hello.active ?? {}).length } }) })
       continue
     }
     process.stdout.write(line + '\n')

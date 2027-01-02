@@ -17,6 +17,8 @@ export type CodexAgent = {
   effort: string
   sandbox: CodexSandbox
   approvals: CodexApprovals
+  /** Started where a sandbox surrounds the session (CODEX_OUTER_SANDBOX): `sandbox` and `approvals` then say what holds where none does. */
+  isOuterSandboxed?: true
   cwd: string
   status: CodexStatus
   /** The running turn, null when none runs. */

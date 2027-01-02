@@ -2,7 +2,7 @@ import type { On, SessionMessage, TurnStepChunk, TurnStepResult } from 'claude-c
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, MockClock } from 'claude-code/testing'
 
-import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, boundAgentState, bridgeTarget, chooseNode, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, githubOwner, listText, MAX_FINISHED_IN_STATE, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure, RECORD_MAX_AGE_MS } from '../hooks/model'
+import { agentDescription, aliasOf, aliasOfType, approvalAnswer, approvalOptions, boundAgentState, bridgeTarget, chooseNode, codexVersionError, configDirs, describeAgent, effectiveDefaults, effortFor, githubOwner, listText, MAX_FINISHED_IN_STATE, MIN_CODEX_VERSION, modelEffortError, modelFor, nodeOptionPreloads, oldBuildNotice, parseHeader, permissionsFor, permissionsIn, resultText, shortCommand, TOOL_SPECS, UPDATE_HINT, withoutPreloads, wrapperAnswer, isCapacityFailure, RECORD_MAX_AGE_MS } from '../hooks/model'
 import type { CodexAgent } from '../types'
 
 // A fake bridge: the relay's stdout is a queue the test pushes NDJSON into,
@@ -523,9 +523,10 @@ test('a codex:* spawn starts the Codex turn with the exact prompt, keyed by the 
   // The job can message the session: scripts/codex-msg as an MCP server, named with the bridge's socket and the job's key.
   const msgKey = String(agent.msgKey)
   expect(msgKey).toMatch(/^[0-9a-f]{32}$/)
-  const started = fake.rpcs[1]?.params as { config: { mcp_servers: Record<string, { command: string; args: string[] }> }; developerInstructions: string }
+  const started = fake.rpcs[1]?.params as { config: { mcp_servers: Record<string, { command: string; args: string[]; env?: Record<string, string> }> }; developerInstructions: string }
   expect(started.config.mcp_servers.claude_agents?.command).toBe(NODE_DEFAULT)
-  expect(started.config.mcp_servers.claude_agents?.args).toEqual([expect.stringMatching(/\/scripts\/codex-msg$/), '/tmp/cxb-test/s', msgKey])
+  expect(started.config.mcp_servers.claude_agents?.args).toEqual([expect.stringMatching(/\/scripts\/codex-msg$/), msgKey])
+  expect(started.config.mcp_servers.claude_agents?.env).toEqual({ CODEX_BRIDGE_ADDRESS: '/tmp/cxb-test/s' })
   expect(started.developerInstructions).toContain('call the message_agent tool of the claude_agents MCP server')
   expect(fake.rpcs[2]?.params).toEqual({ threadId: 'th-1', name: 'calc_tests' })
   expect(fake.rpcs[3]?.params).toMatchObject({ threadId: 'th-1', effort: 'max', input: [{ type: 'text', text: prompt, text_elements: [] }] })
@@ -1162,9 +1163,10 @@ test('an ended turn releases its thread, so Codex unloads it and stops its MCP s
   const before = fake.rpcs.length
   expect(await send($, 'a1', 'next task')).toEqual({ isDelivered: true })
   expect(fake.rpcs.slice(before).map(rpc => rpc.method)).toEqual(['thread/resume', 'turn/start'])
-  const resumed = fake.rpcs[before]?.params as { threadId: string; config: { mcp_servers: { claude_agents: { args: string[] } } } }
+  const resumed = fake.rpcs[before]?.params as { threadId: string; config: { mcp_servers: { claude_agents: { args: string[]; env: Record<string, string> } } } }
   expect(resumed.threadId).toBe('th-1')
-  expect(resumed.config.mcp_servers.claude_agents.args.slice(1)).toEqual(['/tmp/cxb-test/s', agent.msgKey])
+  expect(resumed.config.mcp_servers.claude_agents.args.slice(1)).toEqual([agent.msgKey])
+  expect(resumed.config.mcp_servers.claude_agents.env).toEqual({ CODEX_BRIDGE_ADDRESS: '/tmp/cxb-test/s' })
 
   // That turn's end releases it again; a repeated end does not.
   push(fake, note('turn/completed', { threadId: 'th-1', turn: { id: 'turn-2', status: 'completed', items: [] } }))
@@ -1342,6 +1344,75 @@ test('permissions: auto by default, yolo forces full access and refuses a contra
   expect(approvalAnswer('item/fileChange/requestApproval', {}, { kind: 'always' })).toEqual({ result: { decision: 'acceptForSession' } })
 })
 
+test('inside a sandbox around the session every job runs without one of its own, and a line asking for one is refused', () => {
+  const settings = { codexPath: 'c', nodePath: 'n', defaultEffort: undefined, defaultSandbox: 'workspace-write' as const, defaultApprovals: 'auto' as const, trustedHookOwners: [] }
+  const defaults = effectiveDefaults(settings, { sandbox: 'read-only', approvals: 'ask' }, '1')
+  // What is saved holds without the outer sandbox; permissionsIn gives what the job runs with.
+  const saved = { sandbox: 'read-only', approvals: 'ask', isOuterSandboxed: true } as const
+  for (const args of [{}, { sandbox: 'full-access', approvals: 'never' }]) expect(permissionsFor(args, defaults)).toEqual(saved)
+  expect(permissionsIn({ name: 'job', ...saved }, '1')).toEqual({ sandbox: 'full-access', approvals: 'never' })
+  for (const value of [undefined, '', '0']) expect(permissionsIn({ name: 'job', ...saved }, value)).toEqual({ sandbox: 'read-only', approvals: 'ask' })
+  for (const approvals of ['never', 'yolo'] as const) expect(permissionsIn({ name: 'job', sandbox: 'full-access', approvals }, '1')).toEqual({ sandbox: 'full-access', approvals: 'never' })
+  for (const args of [{ sandbox: 'read-only' }, { sandbox: 'workspace-write' }, { approvals: 'auto' }, { approvals: 'yolo' }]) expect(() => permissionsFor(args, defaults)).toThrow('sandbox of its own')
+  expect(agentDescription('sol', defaults)).not.toContain('read-only|workspace-write')
+  for (const value of [undefined, '', '0']) expect(effectiveDefaults(settings, {}, value)).toEqual({ effort: undefined, sandbox: 'workspace-write', approvals: 'auto' })
+})
+
+test('a codex:* spawn in a session that says it is sandboxed starts its thread without Codex\'s sandbox', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  fake.env.CODEX_OUTER_SANDBOX = '1'
+  await start($, fake)
+  await spawn($, fake)
+  expect(fake.rpcs.find(rpc => rpc.method === 'thread/start')?.params).toMatchObject({ sandbox: 'danger-full-access', approvalPolicy: 'never' })
+  done(fake)
+})
+
+test('a job from a sandboxed session keeps the limits it has elsewhere, and the record says so', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  fake.env.CODEX_OUTER_SANDBOX = '1'
+  await start($, fake)
+  const agent = await spawn($, fake)
+  expect(fake.rpcs.find(rpc => rpc.method === 'turn/start')?.params).toMatchObject({ sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never' })
+  expect(agent).toMatchObject({ sandbox: 'workspace-write', approvals: 'auto', isOuterSandboxed: true })
+  const listed = String((await $.tool.call({ tool: 'mcp__codex__codex_list' } as never)).result)
+  expect(listed).toContain("in the session's sandbox")
+  done(fake)
+})
+
+const idleJob = (extra: Partial<CodexAgent>) => savedAgent('a1', { status: 'idle', currentTurnId: null, sessionId: 'session-1', updatedAt: 999_000, ...extra })
+
+test('such a job resumed where no sandbox surrounds the session runs in its own again', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { a1: idleJob({ sandbox: 'workspace-write', approvals: 'auto', isOuterSandboxed: true }) })
+  await start($, fake)
+  await firstUse($)
+  expect(await send($, 'a1', 'go on')).toMatchObject({ isDelivered: true })
+  expect(fake.rpcs.find(rpc => rpc.method === 'thread/resume')?.params).toMatchObject({ sandbox: 'workspace-write', approvalPolicy: 'on-request' })
+  expect(fake.rpcs.find(rpc => rpc.method === 'turn/start')?.params).toMatchObject({ sandboxPolicy: { type: 'workspaceWrite' }, approvalPolicy: 'on-request' })
+  done(fake)
+})
+
+test('such a job resumed in a sandboxed session runs without Codex\'s sandbox again', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { a1: idleJob({ sandbox: 'workspace-write', approvals: 'auto', isOuterSandboxed: true }) })
+  fake.env.CODEX_OUTER_SANDBOX = '1'
+  await start($, fake)
+  await firstUse($)
+  expect(await send($, 'a1', 'go on')).toMatchObject({ isDelivered: true })
+  expect(fake.rpcs.find(rpc => rpc.method === 'thread/resume')?.params).toMatchObject({ sandbox: 'danger-full-access', approvalPolicy: 'never' })
+  expect(fake.rpcs.find(rpc => rpc.method === 'turn/start')?.params).toMatchObject({ sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never' })
+  done(fake)
+})
+
+test('a job with a sandbox of its own is not resumed in a sandboxed session, where that limit cannot hold', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on, {}, {}, { a1: idleJob({ sandbox: 'read-only', approvals: 'auto' }) })
+  fake.env.CODEX_OUTER_SANDBOX = '1'
+  await start($, fake)
+  await firstUse($)
+  const sent = await send($, 'a1', 'go on')
+  expect(JSON.stringify(sent)).toContain('start a new one')
+  expect(fake.rpcs.filter(rpc => rpc.method === 'turn/start' || rpc.method === 'thread/resume')).toEqual([])
+  done(fake)
+})
+
 test('Windows paths: config dirs split at \\ and end at the drive; commands drop the PowerShell wrapper', () => {
   expect(configDirs('X:\\src\\app\\lib\\', 'X:\\src')).toEqual(['X:\\src\\app\\lib', 'X:\\src\\app', 'X:\\src'])
   expect(configDirs('X:\\elsewhere', 'X:\\src\\')).toEqual(['X:\\elsewhere', 'X:'])
@@ -1370,15 +1441,16 @@ test('Windows paths: config dirs split at \\ and end at the drive; commands drop
   expect(bridgeTarget('http://127.0.0.1:5000/s3cret', '/rpc')).toEqual({ url: 'http://127.0.0.1:5000/s3cret/rpc' })
 })
 
-test("Windows bridge: requests go to the daemon's loopback URL under its secret, and codex-msg gets that URL", { timeoutMs: 20_000 }, async ($, on) => {
+test("Windows bridge: requests go to the daemon's loopback URL under its secret, and codex-msg gets that URL in its environment, not on its command line", { timeoutMs: 20_000 }, async ($, on) => {
   const fake = fakeBridge(on)
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   push(fake, { type: 'ready', socket: 'http://127.0.0.1:5000/s3cret', reattached: false, active: {} })
   const agent = await spawn($, fake, 'x')
   expect(fake.targets.length).toBeGreaterThan(0)
   for (const target of fake.targets) expect(target).toMatch(/^ http:\/\/127\.0\.0\.1:5000\/s3cret\/(rpc|wait|roster|registry\/(read|write))$/)
-  const started = fake.rpcs.find(rpc => rpc.method === 'thread/start')?.params as { config: { mcp_servers: Record<string, { args: string[] }> } }
-  expect(started.config.mcp_servers.claude_agents?.args.slice(1)).toEqual(['http://127.0.0.1:5000/s3cret', String(agent.msgKey)])
+  const started = fake.rpcs.find(rpc => rpc.method === 'thread/start')?.params as { config: { mcp_servers: Record<string, { args: string[]; env?: Record<string, string> }> } }
+  expect(started.config.mcp_servers.claude_agents?.args.slice(1)).toEqual([String(agent.msgKey)])
+  expect(started.config.mcp_servers.claude_agents?.env).toEqual({ CODEX_BRIDGE_ADDRESS: 'http://127.0.0.1:5000/s3cret' })
   done(fake)
 })
 

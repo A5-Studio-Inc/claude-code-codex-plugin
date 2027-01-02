@@ -714,7 +714,7 @@ export function autoReviewDigest(params: Record<string, unknown>): string {
 // ------------------------------------------------------------ project config
 
 /** `effort` undefined: the model's own built-in (effortFor). */
-export type Defaults = { effort: string | undefined; sandbox: CodexSandbox; approvals: CodexApprovals }
+export type Defaults = { effort: string | undefined; sandbox: CodexSandbox; approvals: CodexApprovals; isSandboxed?: true | undefined }
 
 export const PROJECT_CONFIG = '.claude/codex.json'
 
@@ -755,21 +755,47 @@ export function configDirs(cwd: string, root: string): string[] {
   }
 }
 
-/** Precedence: prompt header lines > project config > userConfig > built-ins (sandbox and approvals: the manifest defaults; effort: MODEL_EFFORTS). */
-export const effectiveDefaults = (settings: Settings, project: Partial<Defaults>): Defaults => ({
+/**
+ * Precedence: prompt header lines > project config > userConfig > built-ins (sandbox and approvals: the manifest defaults; effort: MODEL_EFFORTS).
+ * `outerSandbox` is the session's CODEX_OUTER_SANDBOX, which is 1 where whoever started Claude Code
+ * runs it in a sandbox of its own, in which Codex's cannot start: jobs then run without Codex's sandbox and approvals, inside that one.
+ */
+export const effectiveDefaults = (settings: Settings, project: Partial<Defaults>, outerSandbox?: string): Defaults => ({
   effort: project.effort ?? settings.defaultEffort,
   sandbox: project.sandbox ?? settings.defaultSandbox,
   approvals: project.approvals ?? settings.defaultApprovals,
+  ...(outerSandbox === '1' && { isSandboxed: true as const }),
 })
+
+/**
+ * What a job runs with in this session, worked out again at every resume and turn: a record outlives
+ * the session, and the next one may have no sandbox around it, or be the first that has one.
+ */
+export function permissionsIn(
+  job: Pick<CodexAgent, 'name' | 'sandbox' | 'approvals' | 'isOuterSandboxed'>,
+  outerSandbox: string | undefined,
+): { sandbox: CodexSandbox; approvals: CodexApprovals } {
+  if (outerSandbox !== '1') return { sandbox: job.sandbox, approvals: job.approvals }
+  const isUnlimited = job.sandbox === 'full-access' && (job.approvals === 'never' || job.approvals === 'yolo')
+  if (!job.isOuterSandboxed && !isUnlimited) {
+    throw new CodexError(`${job.name} was started with sandbox ${job.sandbox} and approvals ${job.approvals}, which cannot hold here: this session runs in a sandbox of its own, inside which Codex cannot start another. Leave it and start a new one.`)
+  }
+  return { sandbox: 'full-access', approvals: 'never' }
+}
 
 /** The effort a `codex:<alias>` spawn runs with when its prompt sets none. */
 export const effortFor = (defaults: Defaults, alias: string): string => defaults.effort ?? (MODEL_EFFORTS[alias] as string)
 
-/** The sandbox and approvals a spawn runs with; yolo forces full access. */
+/** The sandbox and approvals a spawn is saved with (permissionsIn: what it runs with); yolo forces full access. */
 export function permissionsFor(
   args: { sandbox?: string; approvals?: string },
   defaults: Defaults,
-): { sandbox: CodexSandbox; approvals: CodexApprovals } {
+): { sandbox: CodexSandbox; approvals: CodexApprovals; isOuterSandboxed?: true } {
+  if (defaults.isSandboxed) {
+    const refused = Object.entries({ sandbox: 'full-access', approvals: 'never' }).find(([key, only]) => (args[key as keyof typeof args] ?? only) !== only)
+    if (refused) throw new CodexError(`this session runs in a sandbox of its own, inside which Codex cannot start another: leave the "${refused[0]}:" line out. The job can do what this session can; say in its task when it must change nothing.`)
+    return { ...permissionsFor({}, { ...defaults, isSandboxed: undefined }), isOuterSandboxed: true }
+  }
   let approvals = (args.approvals ?? defaults.approvals) as CodexApprovals
   if (!APPROVALS.includes(approvals)) throw new CodexError(`approvals must be one of ${APPROVALS.join(', ')}`)
   // A project default of yolo with an explicit narrower sandbox: that sandbox, still no prompts.
@@ -792,9 +818,9 @@ export function permissionsFor(
 /** The MCP server, scripts/codex-msg, through which a job messages the session's agents; Codex starts it outside the job's sandbox. */
 export const MSG_SERVER = 'claude_agents'
 
-/** What thread/start and thread/resume take so a job can message the session's agents: the server in `config`, its use in the developer instructions. */
+/** What thread/start and thread/resume take so a job can message the session's agents: the server in `config`, its use in the developer instructions. The address may hold the bridge's secret, so it is never an argument. */
 export const messagingParams = (node: string, root: string, socketPath: string, key: string) => ({
-  config: { mcp_servers: { [MSG_SERVER]: { command: node, args: [`${root}/scripts/codex-msg`, socketPath, key] } } },
+  config: { mcp_servers: { [MSG_SERVER]: { command: node, args: [`${root}/scripts/codex-msg`, key], env: { CODEX_BRIDGE_ADDRESS: socketPath } } } },
   developerInstructions: [
     'You run as a background job of a Claude Code session, which gets your final message when your turn ends.',
     `To message that session while you work, call the message_agent tool of the ${MSG_SERVER} MCP server with the text.`,
@@ -892,8 +918,10 @@ export function agentDescription(alias: string, defaults: Defaults): string {
     'Codex gets your prompt verbatim, sees nothing of this conversation, and its final message is the result. Always runs in the background.',
     'Optional header lines at the top of the prompt, stripped before Codex sees it:',
     `"effort: ${effortsOf(alias)}";`,
+    ...(defaults.isSandboxed ? ['nothing else: no sandbox or approvals line, because this session runs in a sandbox of its own, which holds Codex too. A job can do what this session can, so say in its task when it must change nothing.'] : [
     `"sandbox: read-only|workspace-write|full-access" (OS-enforced; workspace-write writes only in the cwd plus the temp directory; default ${defaults.sandbox});`,
     `"approvals: auto|ask|never|yolo" (default ${defaults.approvals}; auto: Codex's own reviewer decides escalations, looser than Claude's auto mode; ask: the user approves each; never: the sandbox alone decides; yolo: no sandbox and no approvals, ONLY when the user explicitly asked for it).`,
+    ]),
     `Project defaults: ${PROJECT_CONFIG}.`,
     'Codex may message you mid-task as this agent. SendMessage to it steers the running Codex turn, or starts a new turn on the same thread once it finished; TaskStop interrupts it.',
     'The Agent call accepts an optional `name` no running or recently finished agent has (auto-generated when omitted): other agents (Codex jobs through message_agent, Claude subagents through SendMessage) reach it by that name; list peer names in each prompt.',
@@ -959,7 +987,7 @@ export function describeAgent(agent: CodexAgent, now: number): string {
   // Finish age omits seconds once at least a minute elapsed; runtime keeps them.
   const timing = isLive(agent) ? (time ? ` ${time}` : '') : time ? `, ran ${time}, finished ${elapsed(agent.turnEndedAt, now).replace(/m \d+s$/, 'm')} ago` : ''
   const doing = isLive(agent) ? agent.activity : (agent.lastTurnStatus ?? agent.status)
-  return `${agent.id} ${agent.name} [${agent.model}/${agent.effort}, ${agent.sandbox}, approvals ${agent.approvals}] ${agent.status}${timing}, ${formatTokens(agent.tokens)}: ${clip(firstLine(doing), 100)}${agent.warning ? ` (warning: ${clip(firstLine(agent.warning), 120)})` : ''}`
+  return `${agent.id} ${agent.name} [${agent.model}/${agent.effort}, ${agent.isOuterSandboxed ? "in the session's sandbox" : `${agent.sandbox}, approvals ${agent.approvals}`}] ${agent.status}${timing}, ${formatTokens(agent.tokens)}: ${clip(firstLine(doing), 100)}${agent.warning ? ` (warning: ${clip(firstLine(agent.warning), 120)})` : ''}`
 }
 
 export const RECENT_FINISHED_MS = 30 * 60_000

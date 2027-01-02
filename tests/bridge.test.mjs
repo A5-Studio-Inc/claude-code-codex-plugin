@@ -148,7 +148,7 @@ test('the processes codex started end with the daemon, and with codex when it ex
 
 test('codex-msg: message_agent queues {text, to} for the job, list_agents reads the roster the plugin posted', async () => {
   const { address, stop } = await startDaemon()
-  const server = spawn(process.execPath, [MSG, address, 'key-1'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+  const server = spawn(process.execPath, [MSG, 'key-1'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env: { ...process.env, CODEX_BRIDGE_ADDRESS: address } })
   const lines = readline.createInterface({ input: server.stdout })
   const answers = new Map()
   lines.on('line', line => {
@@ -680,5 +680,86 @@ test('a timed-out resume keeps the scratch from cold and previously released thr
   } finally {
     await stop()
     fs.rmSync(fixture, { recursive: true, force: true })
+  }
+})
+
+test('where the system refuses Unix sockets and a folder in /tmp, and every address but localhost goes through a proxy, a relay still serves the session', { skip: process.platform === 'win32' && 'Windows has no Unix socket here' }, async () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-nounix-'))
+  const fake = path.join(scratch, 'fake-codex.mjs')
+  fs.writeFileSync(fake, FAKE_CODEX, { mode: 0o755 })
+  // What a seccomp filter on socket(AF_UNIX) does to a listening server, and a read-only /tmp to the bridge's folder there.
+  const block = path.join(scratch, 'block.cjs')
+  fs.writeFileSync(block, `const fs = require('node:fs')
+const readOnly = name => {
+  const real = fs[name]
+  fs[name] = (path, ...rest) => {
+    if (String(path).startsWith('/tmp/cxb-')) throw Object.assign(new Error('EROFS: read-only file system, ' + path), { code: 'EROFS' })
+    return real(path, ...rest)
+  }
+}
+readOnly('mkdirSync')
+readOnly('accessSync')
+const net = require('node:net')
+const listen = net.Server.prototype.listen
+net.Server.prototype.listen = function (...args) {
+  if (typeof args[0] !== 'string') return listen.apply(this, args)
+  const done = args.at(-1)
+  if (typeof done === 'function') this.once('listening', done)
+  process.nextTick(() => this.emit('error', Object.assign(new Error('listen EPERM: operation not permitted'), { code: 'EPERM' })))
+  return this
+}
+`)
+  const proxied = []
+  const proxy = http.createServer((req, res) => {
+    proxied.push(req.url)
+    res.writeHead(403).end()
+  })
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve))
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: scratch, TMPDIR: scratch, NODE_OPTIONS: `--require ${block}`, NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxyUrl, http_proxy: proxyUrl, NO_PROXY: 'localhost', no_proxy: 'localhost' }
+  const key = randomBytes(8).toString('hex')
+  const relays = []
+  const ready = async (more = {}) => {
+    const relay = spawn(process.execPath, [BRIDGE, fake, key], { stdio: ['ignore', 'pipe', 'ignore'], env: { ...env, ...more } })
+    relays.push(relay)
+    const lines = []
+    readline.createInterface({ input: relay.stdout }).on('line', line => lines.push(JSON.parse(line)))
+    for (let i = 0; i < 100 && lines.length === 0; i += 1) await sleep(100)
+    assert.equal(lines[0]?.type, 'ready', JSON.stringify(lines[0]))
+    return lines[0]
+  }
+  try {
+    const first = await ready()
+    for (const address of [first.socket, first.registry]) assert.match(address, /^http:\/\/localhost:\d+\/[0-9a-f]{32}$/)
+    const health = await call(first.socket, 'GET', '/health')
+    assert.equal(health.ok, true)
+    const denied = await new Promise(resolve => http.get(`${new URL(first.socket).origin}/health`, resolve))
+    assert.equal(denied.statusCode, 403)
+    denied.resume()
+
+    const message = spawn(process.execPath, [MSG, 'key-1'], { stdio: ['pipe', 'pipe', 'ignore'], env: { ...env, NO_PROXY: '', no_proxy: '', CODEX_BRIDGE_ADDRESS: first.socket } })
+    const answer = new Promise(resolve => readline.createInterface({ input: message.stdout }).once('line', resolve))
+    message.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'message_agent', arguments: { text: 'ping' } } })}\n`)
+    assert.match(JSON.parse(await answer).result.content[0].text, /^Queued for the main session/)
+    message.kill()
+
+    relays[0].kill()
+    const again = await ready()
+    assert.equal(again.socket, first.socket)
+    assert.equal((await call(again.socket, 'GET', '/health')).pid, health.pid)
+
+    const sandboxed = await ready({ CODEX_OUTER_SANDBOX: '1' })
+    const own = await call(sandboxed.socket, 'GET', '/health')
+    assert.notEqual(own.pid, health.pid)
+    assert.equal((await call(first.socket, 'GET', '/health')).pid, health.pid)
+    assert.deepEqual(proxied, [])
+    process.kill(own.pid)
+    process.kill(health.pid)
+  } finally {
+    for (const relay of relays) relay.kill()
+    proxy.closeAllConnections()
+    proxy.close()
+    await sleep(300)
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 })
   }
 })
