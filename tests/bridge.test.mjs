@@ -683,13 +683,23 @@ test('a timed-out resume keeps the scratch from cold and previously released thr
   }
 })
 
-test('where the system refuses Unix sockets and every address but localhost goes through a proxy, a relay still serves the session', { skip: process.platform === 'win32' && 'Windows has no Unix socket here' }, async () => {
+test('where the system refuses Unix sockets and a folder in /tmp, and every address but localhost goes through a proxy, a relay still serves the session', { skip: process.platform === 'win32' && 'Windows has no Unix socket here' }, async () => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-nounix-'))
   const fake = path.join(scratch, 'fake-codex.mjs')
   fs.writeFileSync(fake, FAKE_CODEX, { mode: 0o755 })
-  // What a seccomp filter on socket(AF_UNIX) does to a listening server.
+  // What a seccomp filter on socket(AF_UNIX) does to a listening server, and a read-only /tmp to the bridge's folder there.
   const block = path.join(scratch, 'block.cjs')
-  fs.writeFileSync(block, `const net = require('node:net')
+  fs.writeFileSync(block, `const fs = require('node:fs')
+const readOnly = name => {
+  const real = fs[name]
+  fs[name] = (path, ...rest) => {
+    if (String(path).startsWith('/tmp/cxb-')) throw Object.assign(new Error('EROFS: read-only file system, ' + path), { code: 'EROFS' })
+    return real(path, ...rest)
+  }
+}
+readOnly('mkdirSync')
+readOnly('accessSync')
+const net = require('node:net')
 const listen = net.Server.prototype.listen
 net.Server.prototype.listen = function (...args) {
   if (typeof args[0] !== 'string') return listen.apply(this, args)
@@ -706,7 +716,7 @@ net.Server.prototype.listen = function (...args) {
   })
   await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve))
   const proxyUrl = `http://127.0.0.1:${proxy.address().port}`
-  const env = { ...process.env, CLAUDE_CONFIG_DIR: scratch, NODE_OPTIONS: `--require ${block}`, NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxyUrl, http_proxy: proxyUrl, NO_PROXY: 'localhost', no_proxy: 'localhost' }
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: scratch, TMPDIR: scratch, NODE_OPTIONS: `--require ${block}`, NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxyUrl, http_proxy: proxyUrl, NO_PROXY: 'localhost', no_proxy: 'localhost' }
   const key = randomBytes(8).toString('hex')
   const relays = []
   const ready = async () => {
@@ -744,8 +754,6 @@ net.Server.prototype.listen = function (...args) {
     proxy.closeAllConnections()
     proxy.close()
     await sleep(300)
-    const base = `/tmp/cxb-${process.getuid()}`
-    for (const name of fs.readdirSync(base).filter(name => name.startsWith(key))) fs.rmSync(path.join(base, name), { recursive: true, force: true })
     fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 })
   }
 })

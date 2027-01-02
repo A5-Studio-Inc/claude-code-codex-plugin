@@ -1342,6 +1342,25 @@ test('permissions: auto by default, yolo forces full access and refuses a contra
   expect(approvalAnswer('item/fileChange/requestApproval', {}, { kind: 'always' })).toEqual({ result: { decision: 'acceptForSession' } })
 })
 
+test('inside a sandbox around the session every job runs without one of its own, and a line asking for one is refused', () => {
+  const settings = { codexPath: 'c', nodePath: 'n', defaultEffort: undefined, defaultSandbox: 'workspace-write' as const, defaultApprovals: 'auto' as const, trustedHookOwners: [] }
+  const defaults = effectiveDefaults(settings, { sandbox: 'read-only', approvals: 'ask' }, '1')
+  expect(permissionsFor({}, defaults)).toEqual({ sandbox: 'full-access', approvals: 'never' })
+  expect(permissionsFor({ sandbox: 'full-access', approvals: 'never' }, defaults)).toEqual({ sandbox: 'full-access', approvals: 'never' })
+  for (const args of [{ sandbox: 'read-only' }, { sandbox: 'workspace-write' }, { approvals: 'auto' }, { approvals: 'yolo' }]) expect(() => permissionsFor(args, defaults)).toThrow('sandbox of its own')
+  expect(agentDescription('sol', defaults)).not.toContain('read-only|workspace-write')
+  for (const value of [undefined, '', '0']) expect(effectiveDefaults(settings, {}, value)).toEqual({ effort: undefined, sandbox: 'workspace-write', approvals: 'auto' })
+})
+
+test('a codex:* spawn in a session that says it is sandboxed starts its thread without Codex\'s sandbox', { timeoutMs: 20_000 }, async ($, on) => {
+  const fake = fakeBridge(on)
+  fake.env.CODEX_OUTER_SANDBOX = '1'
+  await start($, fake)
+  await spawn($, fake)
+  expect(fake.rpcs.find(rpc => rpc.method === 'thread/start')?.params).toMatchObject({ sandbox: 'danger-full-access', approvalPolicy: 'never' })
+  done(fake)
+})
+
 test('Windows paths: config dirs split at \\ and end at the drive; commands drop the PowerShell wrapper', () => {
   expect(configDirs('X:\\src\\app\\lib\\', 'X:\\src')).toEqual(['X:\\src\\app\\lib', 'X:\\src\\app', 'X:\\src'])
   expect(configDirs('X:\\elsewhere', 'X:\\src\\')).toEqual(['X:\\elsewhere', 'X:'])

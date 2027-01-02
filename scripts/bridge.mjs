@@ -116,8 +116,8 @@ const BUILD = createHash('sha256').update(SELF).update(fs.readFileSync(SELF)).di
 const isLegacyDir = name => /^[A-Za-z0-9]+$/.test(name)
 const IS_WINDOWS = process.platform === 'win32'
 
-/** What listening on a Unix socket fails with where a sandbox refuses the whole address family. */
-const NO_UNIX_SOCKETS = ['EPERM', 'EAFNOSUPPORT']
+/** What listening on a Unix socket fails with where a sandbox refuses the whole address family, or where the temp directory's path is too long for one. */
+const NO_UNIX_SOCKETS = ['EPERM', 'EAFNOSUPPORT', 'ENAMETOOLONG', 'EINVAL']
 
 /** Where the daemon in `dir` listens: its Unix socket, or the loopback address it wrote to <dir>/s (on Windows null before it did). */
 const addressOf = dir => {
@@ -1014,8 +1014,17 @@ const privateBase = () => {
     fs.mkdirSync(base, { recursive: true })
     return base
   }
-  const base = `/tmp/cxb-${process.getuid()}`
-  fs.mkdirSync(base, { recursive: true, mode: 0o700 })
+  // /tmp keeps a Unix socket's path short; a sandbox may leave only the session's own temp directory writable.
+  const name = `cxb-${process.getuid()}`
+  let base = path.join('/tmp', name)
+  try {
+    fs.mkdirSync(base, { recursive: true, mode: 0o700 })
+    fs.accessSync(base, fs.constants.W_OK)
+  } catch (error) {
+    if (!['EROFS', 'EACCES', 'EPERM', 'ENOENT'].includes(error.code)) throw error
+    base = path.join(os.tmpdir(), name)
+    fs.mkdirSync(base, { recursive: true, mode: 0o700 })
+  }
   const stat = fs.lstatSync(base)
   if (!stat.isDirectory() || stat.uid !== process.getuid()) throw new Error(`${base} is not a directory this user owns`)
   if ((stat.mode & 0o077) !== 0) fs.chmodSync(base, 0o700)

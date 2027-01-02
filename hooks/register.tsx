@@ -1751,7 +1751,7 @@ export const register: Register = (on, options) => {
       $.ui.log(`codex: ${errorText(error)}`)
     }
     for (const tool of TOOL_SPECS) await $.tool.register(tool)
-    const defaults = effectiveDefaults(settings, project)
+    const defaults = effectiveDefaults(settings, project, await $.env.get('CODEX_OUTER_SANDBOX'))
     // One call written out per MODEL_ALIASES entry, in its order, with a fixed permissionMode: the plugin directory accepts no other form.
     await $.agent.register({ name: 'luna', description: agentDescription('luna', defaults), prompt: WRAPPER_PROMPT, tools: [AWAIT_TOOL, 'SendMessage', HANDBACK_TOOL], model: WRAPPER_MODEL, background: true, omitClaudeMd: true, permissionMode: 'default' })
     await $.agent.register({ name: 'sol', description: agentDescription('sol', defaults), prompt: WRAPPER_PROMPT, tools: [AWAIT_TOOL, 'SendMessage', HANDBACK_TOOL], model: WRAPPER_MODEL, background: true, omitClaudeMd: true, permissionMode: 'default' })
@@ -1821,7 +1821,7 @@ export const register: Register = (on, options) => {
         const header = parseHeader(e.prompt)
         body = header.body
         if (body.trim() === '') return { deny: 'codex: the prompt is empty once its header lines are taken off' }
-        const defaults = effectiveDefaults(settings, await projectConfig($))
+        const defaults = effectiveDefaults(settings, await projectConfig($), await $.env.get('CODEX_OUTER_SANDBOX'))
         // A bridge that is down starts here again, or the refusal says why it did not; its relay has read `codex --version`.
         await bridgeSocket($)
         const outdated = codexVersionError(codexVersion)
