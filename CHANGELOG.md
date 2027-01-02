@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.18-a5.9
+
+- Jobs run inside a sandbox that refuses Unix sockets: the bridge then serves on a loopback port with a secret in its address, as on Windows. Behind a proxy it needs `localhost` or `127.0.0.1` in `NO_PROXY`; the bridge's own programs never use the proxy for it (AGT-351).
+
 ## 1.0.18-a5.8
 
 - Jobs start again after something deleted the bridge's folder of job temporary files. Before, every later job failed with `ENOENT` until the bridge restarted. A job that had files there fails with a message that says so, and a folder or link that someone else put in its place is still refused (PLAT-1097).

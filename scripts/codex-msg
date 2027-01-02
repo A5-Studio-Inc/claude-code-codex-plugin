@@ -3,7 +3,7 @@
 // Claude session that runs it: the main session, other codex:* jobs and
 // Claude subagents.
 //
-//   node codex-msg <socket> <key>      (<socket>: on Windows the bridge's loopback URL)
+//   node codex-msg <socket> <key>      (<socket>: the bridge's loopback URL where it has no Unix socket)
 //
 // The plugin names it in the Codex thread's config (mcp_servers.claude_agents),
 // so codex app-server starts it outside the job's sandbox: Codex's read-only
@@ -18,7 +18,11 @@
 const http = require('node:http')
 const readline = require('node:readline')
 
-const [socketPath, key] = process.argv.slice(2)
+const [address, key] = process.argv.slice(2)
+// The bridge listens on 127.0.0.1, whichever name its address gives.
+const socketPath = address?.replace(/^http:\/\/localhost:/, 'http://127.0.0.1:')
+// Not Node's default agent, which would follow HTTP_PROXY.
+const DIRECT = new http.Agent()
 if (!socketPath || !key) {
   process.stderr.write('usage: codex-msg <socket> <key>\n')
   process.exit(2)
@@ -54,11 +58,11 @@ const write = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', .
 const post = (route, payload) =>
   new Promise(resolve => {
     const body = JSON.stringify(payload)
-    // On Windows the bridge's address is a loopback URL rather than a socket (see scripts/bridge.mjs).
+    // The bridge's address is a loopback URL where it has no Unix socket (see scripts/bridge.mjs).
     const [url, via] = /^https?:/.test(socketPath) ? [`${socketPath}${route}`, {}] : [`http://bridge${route}`, { socketPath }]
     const req = http.request(
       url,
-      { ...via, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } },
+      { ...via, agent: DIRECT, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } },
       res => {
         let answer = ''
         res.setEncoding('utf8')
