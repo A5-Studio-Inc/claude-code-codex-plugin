@@ -818,9 +818,9 @@ export function permissionsFor(
 /** The MCP server, scripts/codex-msg, through which a job messages the session's agents; Codex starts it outside the job's sandbox. */
 export const MSG_SERVER = 'claude_agents'
 
-/** What thread/start and thread/resume take so a job can message the session's agents: the server in `config`, its use in the developer instructions. */
+/** What thread/start and thread/resume take so a job can message the session's agents: the server in `config`, its use in the developer instructions. The address may hold the bridge's secret, so it is never an argument. */
 export const messagingParams = (node: string, root: string, socketPath: string, key: string) => ({
-  config: { mcp_servers: { [MSG_SERVER]: { command: node, args: [`${root}/scripts/codex-msg`, socketPath, key] } } },
+  config: { mcp_servers: { [MSG_SERVER]: { command: node, args: [`${root}/scripts/codex-msg`, key], env: { CODEX_BRIDGE_ADDRESS: socketPath } } } },
   developerInstructions: [
     'You run as a background job of a Claude Code session, which gets your final message when your turn ends.',
     `To message that session while you work, call the message_agent tool of the ${MSG_SERVER} MCP server with the text.`,

@@ -523,9 +523,10 @@ test('a codex:* spawn starts the Codex turn with the exact prompt, keyed by the 
   // The job can message the session: scripts/codex-msg as an MCP server, named with the bridge's socket and the job's key.
   const msgKey = String(agent.msgKey)
   expect(msgKey).toMatch(/^[0-9a-f]{32}$/)
-  const started = fake.rpcs[1]?.params as { config: { mcp_servers: Record<string, { command: string; args: string[] }> }; developerInstructions: string }
+  const started = fake.rpcs[1]?.params as { config: { mcp_servers: Record<string, { command: string; args: string[]; env?: Record<string, string> }> }; developerInstructions: string }
   expect(started.config.mcp_servers.claude_agents?.command).toBe(NODE_DEFAULT)
-  expect(started.config.mcp_servers.claude_agents?.args).toEqual([expect.stringMatching(/\/scripts\/codex-msg$/), '/tmp/cxb-test/s', msgKey])
+  expect(started.config.mcp_servers.claude_agents?.args).toEqual([expect.stringMatching(/\/scripts\/codex-msg$/), msgKey])
+  expect(started.config.mcp_servers.claude_agents?.env).toEqual({ CODEX_BRIDGE_ADDRESS: '/tmp/cxb-test/s' })
   expect(started.developerInstructions).toContain('call the message_agent tool of the claude_agents MCP server')
   expect(fake.rpcs[2]?.params).toEqual({ threadId: 'th-1', name: 'calc_tests' })
   expect(fake.rpcs[3]?.params).toMatchObject({ threadId: 'th-1', effort: 'max', input: [{ type: 'text', text: prompt, text_elements: [] }] })
@@ -1162,9 +1163,10 @@ test('an ended turn releases its thread, so Codex unloads it and stops its MCP s
   const before = fake.rpcs.length
   expect(await send($, 'a1', 'next task')).toEqual({ isDelivered: true })
   expect(fake.rpcs.slice(before).map(rpc => rpc.method)).toEqual(['thread/resume', 'turn/start'])
-  const resumed = fake.rpcs[before]?.params as { threadId: string; config: { mcp_servers: { claude_agents: { args: string[] } } } }
+  const resumed = fake.rpcs[before]?.params as { threadId: string; config: { mcp_servers: { claude_agents: { args: string[]; env: Record<string, string> } } } }
   expect(resumed.threadId).toBe('th-1')
-  expect(resumed.config.mcp_servers.claude_agents.args.slice(1)).toEqual(['/tmp/cxb-test/s', agent.msgKey])
+  expect(resumed.config.mcp_servers.claude_agents.args.slice(1)).toEqual([agent.msgKey])
+  expect(resumed.config.mcp_servers.claude_agents.env).toEqual({ CODEX_BRIDGE_ADDRESS: '/tmp/cxb-test/s' })
 
   // That turn's end releases it again; a repeated end does not.
   push(fake, note('turn/completed', { threadId: 'th-1', turn: { id: 'turn-2', status: 'completed', items: [] } }))
@@ -1439,15 +1441,16 @@ test('Windows paths: config dirs split at \\ and end at the drive; commands drop
   expect(bridgeTarget('http://127.0.0.1:5000/s3cret', '/rpc')).toEqual({ url: 'http://127.0.0.1:5000/s3cret/rpc' })
 })
 
-test("Windows bridge: requests go to the daemon's loopback URL under its secret, and codex-msg gets that URL", { timeoutMs: 20_000 }, async ($, on) => {
+test("Windows bridge: requests go to the daemon's loopback URL under its secret, and codex-msg gets that URL in its environment, not on its command line", { timeoutMs: 20_000 }, async ($, on) => {
   const fake = fakeBridge(on)
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   push(fake, { type: 'ready', socket: 'http://127.0.0.1:5000/s3cret', reattached: false, active: {} })
   const agent = await spawn($, fake, 'x')
   expect(fake.targets.length).toBeGreaterThan(0)
   for (const target of fake.targets) expect(target).toMatch(/^ http:\/\/127\.0\.0\.1:5000\/s3cret\/(rpc|wait|roster|registry\/(read|write))$/)
-  const started = fake.rpcs.find(rpc => rpc.method === 'thread/start')?.params as { config: { mcp_servers: Record<string, { args: string[] }> } }
-  expect(started.config.mcp_servers.claude_agents?.args.slice(1)).toEqual(['http://127.0.0.1:5000/s3cret', String(agent.msgKey)])
+  const started = fake.rpcs.find(rpc => rpc.method === 'thread/start')?.params as { config: { mcp_servers: Record<string, { args: string[]; env?: Record<string, string> }> } }
+  expect(started.config.mcp_servers.claude_agents?.args.slice(1)).toEqual([String(agent.msgKey)])
+  expect(started.config.mcp_servers.claude_agents?.env).toEqual({ CODEX_BRIDGE_ADDRESS: 'http://127.0.0.1:5000/s3cret' })
   done(fake)
 })
 

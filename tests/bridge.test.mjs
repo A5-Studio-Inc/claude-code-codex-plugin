@@ -148,7 +148,7 @@ test('the processes codex started end with the daemon, and with codex when it ex
 
 test('codex-msg: message_agent queues {text, to} for the job, list_agents reads the roster the plugin posted', async () => {
   const { address, stop } = await startDaemon()
-  const server = spawn(process.execPath, [MSG, address, 'key-1'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+  const server = spawn(process.execPath, [MSG, 'key-1'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env: { ...process.env, CODEX_BRIDGE_ADDRESS: address } })
   const lines = readline.createInterface({ input: server.stdout })
   const answers = new Map()
   lines.on('line', line => {
@@ -719,8 +719,8 @@ net.Server.prototype.listen = function (...args) {
   const env = { ...process.env, CLAUDE_CONFIG_DIR: scratch, TMPDIR: scratch, NODE_OPTIONS: `--require ${block}`, NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxyUrl, http_proxy: proxyUrl, NO_PROXY: 'localhost', no_proxy: 'localhost' }
   const key = randomBytes(8).toString('hex')
   const relays = []
-  const ready = async () => {
-    const relay = spawn(process.execPath, [BRIDGE, fake, key], { stdio: ['ignore', 'pipe', 'ignore'], env })
+  const ready = async (more = {}) => {
+    const relay = spawn(process.execPath, [BRIDGE, fake, key], { stdio: ['ignore', 'pipe', 'ignore'], env: { ...env, ...more } })
     relays.push(relay)
     const lines = []
     readline.createInterface({ input: relay.stdout }).on('line', line => lines.push(JSON.parse(line)))
@@ -737,7 +737,7 @@ net.Server.prototype.listen = function (...args) {
     assert.equal(denied.statusCode, 403)
     denied.resume()
 
-    const message = spawn(process.execPath, [MSG, first.socket, 'key-1'], { stdio: ['pipe', 'pipe', 'ignore'], env: { ...env, NO_PROXY: '', no_proxy: '' } })
+    const message = spawn(process.execPath, [MSG, 'key-1'], { stdio: ['pipe', 'pipe', 'ignore'], env: { ...env, NO_PROXY: '', no_proxy: '', CODEX_BRIDGE_ADDRESS: first.socket } })
     const answer = new Promise(resolve => readline.createInterface({ input: message.stdout }).once('line', resolve))
     message.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'message_agent', arguments: { text: 'ping' } } })}\n`)
     assert.match(JSON.parse(await answer).result.content[0].text, /^Queued for the main session/)
@@ -747,7 +747,13 @@ net.Server.prototype.listen = function (...args) {
     const again = await ready()
     assert.equal(again.socket, first.socket)
     assert.equal((await call(again.socket, 'GET', '/health')).pid, health.pid)
+
+    const sandboxed = await ready({ CODEX_OUTER_SANDBOX: '1' })
+    const own = await call(sandboxed.socket, 'GET', '/health')
+    assert.notEqual(own.pid, health.pid)
+    assert.equal((await call(first.socket, 'GET', '/health')).pid, health.pid)
     assert.deepEqual(proxied, [])
+    process.kill(own.pid)
     process.kill(health.pid)
   } finally {
     for (const relay of relays) relay.kill()

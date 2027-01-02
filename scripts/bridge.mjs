@@ -1066,7 +1066,8 @@ async function relay(codexPath, sessionKey) {
   }
   const registry = await serveRegistry()
 
-  const key = sessionKey.replace(/[^A-Za-z0-9]/g, '').slice(0, 16) || 'default'
+  // A session in an outer sandbox never shares a daemon with one outside it: that daemon's jobs would run outside the sandbox.
+  const key = (sessionKey.replace(/[^A-Za-z0-9]/g, '').slice(0, 16) || 'default') + (process.env.CODEX_OUTER_SANDBOX === '1' ? 's' : '')
   const base = privateBase()
   const dir = path.join(base, `${key}-${BUILD}`)
 
